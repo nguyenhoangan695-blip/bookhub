@@ -94,3 +94,19 @@ CREATE TABLE IF NOT EXISTS reviews (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   FOREIGN KEY (book_id) REFERENCES books(book_id) ON DELETE CASCADE
 );
+
+
+CREATE TABLE IF NOT EXISTS user_ebooks (
+  user_id INTEGER NOT NULL,
+  book_id INTEGER NOT NULL,
+  order_id INTEGER,
+  unlocked_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (user_id, book_id),
+  FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
+  FOREIGN KEY (book_id) REFERENCES books(book_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS app_meta (
+  meta_key TEXT PRIMARY KEY,
+  meta_value TEXT NOT NULL
+);

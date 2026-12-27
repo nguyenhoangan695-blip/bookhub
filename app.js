@@ -190,6 +190,7 @@
                         </div>
 
                         <a href="#/profile"><span>♙</span> Hồ sơ cá nhân</a>
+                        <a href="#/library"><span>📖</span> Tủ E-book của tôi</a>
                         <a href="#/favorites"><span>♡</span> Sách yêu thích</a>
                         <a href="#/orders"><span>▤</span> Đơn hàng của tôi</a>
 
@@ -229,6 +230,8 @@
         document.querySelectorAll(".category-nav a[data-nav]").forEach(a => a.classList.remove("nav-active"));
         if (currentPath === "/" || currentPath === "") {
             document.querySelector('.category-nav a[data-nav="home"]')?.classList.add("nav-active");
+        } else if (currentPath.startsWith("/library")) {
+            document.querySelector('.category-nav a[data-nav="library"]')?.classList.add("nav-active");
         } else if (currentPath.startsWith("/favorites")) {
             document.querySelector('.category-nav a[data-nav="favorites"]')?.classList.add("nav-active");
         } else if (currentPath.startsWith("/book")) {
@@ -358,19 +361,45 @@
     // =========================================================================
     // E-BOOK PREVIEW READER MODAL
     // =========================================================================
+    async function buyAndUnlockEbook(bookId) {
+        const user = BookHubAPI.getCurrentUser();
+        if (!user) {
+            closeReader();
+            setFlash("info", "Vui lòng đăng nhập để mua và mở khóa toàn bộ các chương E-book.");
+            navigate("#/login");
+            return;
+        }
+        try {
+            const existing = (BookHubAPI.state.cartItems || []).find(i => i.bookId === bookId);
+            if (!existing) {
+                await BookHubAPI.addToCart(bookId, 1);
+            }
+            updateHeader(parseHash().path);
+            closeReader();
+            showToast("info", "Đã chọn thanh toán VietQR — xác nhận để mở khóa đọc ngay!");
+            navigate("#/checkout?pay=VietQR");
+        } catch (err) {
+            showToast("danger", err.message);
+        }
+    }
+
     function renderReaderBody() {
         const b = readerState.book;
         if (!b) return;
         const chapters = Array.isArray(b.sampleChapters) && b.sampleChapters.length
             ? b.sampleChapters
-            : [{ title: "Chương 1: Giới thiệu", content: b.description || "Nội dung đọc thử đang được cập nhật." }];
+            : [{ title: "Chương 1: Giới thiệu", content: b.description || "Nội dung đọc thử đang được cập nhật.", locked: false }];
 
+        const isUnlocked = BookHubAPI.hasUnlockedBook(b.bookId);
         const idx = Math.min(Math.max(0, readerState.chapterIdx), chapters.length - 1);
         readerState.chapterIdx = idx;
         const ch = chapters[idx];
+        const isLockedChapter = Boolean(ch.locked && !isUnlocked && idx > 0);
 
         readerBookTitle.textContent = b.title;
-        readerBookAuthor.textContent = b.author;
+        readerBookAuthor.innerHTML = escapeHtml(b.author) + (isUnlocked
+            ? `<span class="reader-unlocked-pill">🔓 Đã mở khóa trọn bộ (${chapters.length} chương)</span>`
+            : `<span style="margin-left:8px;opacity:.75;">· Miễn phí Chương 1/${chapters.length}</span>`);
         readerFontLabel.textContent = `${readerState.fontSize}px`;
         readerFontFamilyBtn.textContent = readerState.font === "serif" ? "Serif" : "Sans";
 
@@ -380,11 +409,16 @@
             btn.classList.toggle("active", btn.getAttribute("data-theme") === readerState.theme);
         });
 
-        readerChaptersNav.innerHTML = chapters.map((c, i) => `
-            <button type="button" class="reader-chapter-tab ${i === idx ? "active" : ""}" data-ch="${i}">
-                ${escapeHtml(c.title)}
-            </button>
-        `).join("");
+        readerChaptersNav.innerHTML = chapters.map((c, i) => {
+            const locked = Boolean(c.locked && !isUnlocked && i > 0);
+            const prefix = locked ? "🔒 " : (isUnlocked ? "✓ " : (i === 0 ? "★ " : ""));
+            const suffix = (!isUnlocked && i === 0) ? " (Miễn phí)" : "";
+            return `
+                <button type="button" class="reader-chapter-tab ${i === idx ? "active" : ""} ${locked ? "is-locked" : ""}" data-ch="${i}">
+                    ${prefix}${escapeHtml(c.title)}${suffix}
+                </button>
+            `;
+        }).join("");
 
         readerChaptersNav.querySelectorAll(".reader-chapter-tab").forEach(btn => {
             btn.addEventListener("click", () => {
@@ -396,31 +430,77 @@
         const pct = Math.round(((idx + 1) / chapters.length) * 100);
         readerProgressBar.style.width = `${pct}%`;
 
-        const paragraphs = String(ch.content || "").split(/\n+/).filter(Boolean);
         readerContent.style.fontSize = `${readerState.fontSize}px`;
-        readerContent.innerHTML = `
-            <h2>${escapeHtml(ch.title)}</h2>
-            ${paragraphs.map(p => `<p>${escapeHtml(p)}</p>`).join("")}
-            <div class="mt-4 pt-3 d-flex justify-content-between align-items-center" style="border-top:1px solid var(--r-border);font-size:12px;">
-                <button type="button" class="reader-chip-btn" id="readerPrevBtn" ${idx === 0 ? "disabled" : ""}>← Chương trước</button>
-                <span style="color:var(--r-muted);">Trang xem thử ${idx + 1}/${chapters.length}</span>
-                <button type="button" class="reader-chip-btn" id="readerNextBtn" ${idx >= chapters.length - 1 ? "disabled" : ""}>Chương tiếp →</button>
-            </div>
-        `;
-        readerContent.scrollTop = 0;
 
-        document.getElementById("readerPrevBtn")?.addEventListener("click", () => {
-            if (readerState.chapterIdx > 0) {
-                readerState.chapterIdx--;
+        if (isLockedChapter) {
+            const previewText = ch.preview || "Nội dung chương này chỉ dành cho độc giả đã sở hữu bản E-book...";
+            readerContent.innerHTML = `
+                <h2>🔒 ${escapeHtml(ch.title)}</h2>
+                <div class="reader-paywall-preview-wrap">
+                    <div class="reader-paywall-preview">
+                        <p>${escapeHtml(previewText)}</p>
+                    </div>
+                    <div class="reader-paywall-fade"></div>
+                </div>
+
+                <div class="reader-paywall-card">
+                    <div class="reader-paywall-icon">🔒</div>
+                    <h3>Mở khóa để đọc tiếp chương này</h3>
+                    <p>Bạn đang xem phần giới thiệu miễn phí Chương 1. Mua cuốn <strong>"${escapeHtml(b.title)}"</strong> (${formatMoney(b.price)}) để mở khóa toàn bộ <strong>${chapters.length} chương</strong> và lưu vĩnh viễn trong Tủ E-book của bạn.</p>
+                    <div class="reader-paywall-highlight">⚡ Chọn thanh toán VietQR — mở khóa đọc ngay lập tức!</div>
+                    <div class="reader-paywall-actions">
+                        <button type="button" class="reader-unlock-btn" id="readerBuyUnlockBtn">
+                            ⚡ Mua &amp; mở khóa ngay (${formatMoney(b.price)})
+                        </button>
+                        <button type="button" class="reader-chip-btn" id="readerBackFreeBtn">← Về Chương 1 miễn phí</button>
+                    </div>
+                </div>
+            `;
+            document.getElementById("readerBuyUnlockBtn")?.addEventListener("click", () => buyAndUnlockEbook(b.bookId));
+            document.getElementById("readerBackFreeBtn")?.addEventListener("click", () => {
+                readerState.chapterIdx = 0;
                 renderReaderBody();
-            }
-        });
-        document.getElementById("readerNextBtn")?.addEventListener("click", () => {
-            if (readerState.chapterIdx < chapters.length - 1) {
-                readerState.chapterIdx++;
-                renderReaderBody();
-            }
-        });
+            });
+        } else {
+            const paragraphs = String(ch.content || "").split(/\n+/).filter(Boolean);
+            const freeEndBanner = (!isUnlocked && idx === 0 && chapters.length > 1) ? `
+                <div class="reader-free-end-banner">
+                    <div>
+                        <strong>Bạn đã đọc hết Chương 1 miễn phí!</strong><br />
+                        <span style="color:var(--r-muted);">Còn ${chapters.length - 1} chương tiếp theo đang bị khóa — mở khóa đọc ngay qua VietQR.</span>
+                    </div>
+                    <button type="button" class="reader-unlock-btn" id="readerUnlockFromCh1Btn" style="padding:9px 18px;font-size:13px;">
+                        🔒 Mở khóa (${formatMoney(b.price)})
+                    </button>
+                </div>
+            ` : "";
+
+            readerContent.innerHTML = `
+                <h2>${escapeHtml(ch.title)}</h2>
+                ${paragraphs.map(p => `<p>${escapeHtml(p)}</p>`).join("")}
+                ${freeEndBanner}
+                <div class="mt-4 pt-3 d-flex justify-content-between align-items-center" style="border-top:1px solid var(--r-border);font-size:12px;">
+                    <button type="button" class="reader-chip-btn" id="readerPrevBtn" ${idx === 0 ? "disabled" : ""}>← Chương trước</button>
+                    <span style="color:var(--r-muted);">Chương ${idx + 1}/${chapters.length}${isUnlocked ? " · Đã mở khóa" : (idx === 0 ? " · Miễn phí" : "")}</span>
+                    <button type="button" class="reader-chip-btn" id="readerNextBtn" ${idx >= chapters.length - 1 ? "disabled" : ""}>Chương tiếp →</button>
+                </div>
+            `;
+
+            document.getElementById("readerUnlockFromCh1Btn")?.addEventListener("click", () => buyAndUnlockEbook(b.bookId));
+            document.getElementById("readerPrevBtn")?.addEventListener("click", () => {
+                if (readerState.chapterIdx > 0) {
+                    readerState.chapterIdx--;
+                    renderReaderBody();
+                }
+            });
+            document.getElementById("readerNextBtn")?.addEventListener("click", () => {
+                if (readerState.chapterIdx < chapters.length - 1) {
+                    readerState.chapterIdx++;
+                    renderReaderBody();
+                }
+            });
+        }
+        readerContent.scrollTop = 0;
     }
 
     function openReader(bookId) {
@@ -905,6 +985,91 @@
         bindBookCardEvents();
     }
 
+
+    // =========================================================================
+    // 3b. TỦ E-BOOK CỦA TÔI (#/library)
+    // =========================================================================
+    function renderLibrary(state) {
+        setTitle("Tủ E-book của tôi");
+        const user = BookHubAPI.getCurrentUser();
+        if (!user) {
+            appEl.innerHTML = `
+                <section class="book-catalog">
+                    <div class="catalog-empty">
+                        <div class="empty-icon">📖</div>
+                        <h3>Đăng nhập để mở Tủ E-book của bạn</h3>
+                        <p>Mọi cuốn sách bạn đã mở khóa qua VietQR sẽ được lưu đồng bộ vĩnh viễn trên Cloud D1.</p>
+                        <a href="#/login" class="btn btn-success px-4">Đăng nhập ngay</a>
+                    </div>
+                </section>
+            `;
+            return;
+        }
+
+        const isAdmin = user.role === "Admin";
+        const ownedSet = new Set(state.ownedBookIds || []);
+        const libraryBooks = isAdmin
+            ? state.books
+            : state.books.filter(b => ownedSet.has(b.bookId));
+        const catMap = new Map(state.categories.map(c => [c.categoryId, c.categoryName]));
+
+        appEl.innerHTML = `
+            <section class="book-catalog">
+                ${consumeFlashHtml()}
+                <div class="catalog-heading">
+                    <div>
+                        <span class="catalog-eyebrow">MY E-BOOK LIBRARY</span>
+                        <h1>Tủ <em>E-book của tôi</em></h1>
+                        <p>${isAdmin ? "Tài khoản Admin có quyền đọc trọn bộ toàn bộ sách để kiểm duyệt nội dung." : "Toàn bộ sách điện tử bạn đã mua & mở khóa thành công."}</p>
+                    </div>
+                    <div class="catalog-count">
+                        <strong>${libraryBooks.length}</strong>
+                        <span>cuốn đã mở</span>
+                    </div>
+                </div>
+
+                ${libraryBooks.length === 0 ? `
+                    <div class="catalog-empty">
+                        <div class="empty-icon">📚</div>
+                        <h3>Tủ E-book của bạn đang trống</h3>
+                        <p>Hãy đọc thử miễn phí Chương 1 của bất kỳ cuốn sách nào, sau đó thanh toán VietQR để mở khóa trọn bộ đọc ngay!</p>
+                        <a href="#/books?type=Ebook" class="btn btn-success">Khám phá kho E-book</a>
+                    </div>
+                ` : `
+                    <div class="book-grid">
+                        ${libraryBooks.map(book => {
+                            const img = safeImageUrl(book.imageUrl, PLACEHOLDER_SM);
+                            const catName = catMap.get(book.categoryId) || "Sách";
+                            const totalCh = book.totalChapters || (book.sampleChapters || []).length || 1;
+                            return `
+                                <article class="book-card">
+                                    <div class="book-cover-wrap">
+                                        <a href="#/book/${book.bookId}" class="book-cover">
+                                            <img src="${escapeHtml(img)}" alt="${escapeHtml(book.title)}" loading="lazy"
+                                                 onerror="this.onerror=null;this.src='${PLACEHOLDER_SM}';" />
+                                            <span class="library-card-badge">🔓 TRỌN BỘ ${totalCh} CHƯƠNG</span>
+                                        </a>
+                                    </div>
+                                    <div class="book-card-content">
+                                        <span class="book-category">${escapeHtml(catName)}</span>
+                                        <h3><a href="#/book/${book.bookId}">${escapeHtml(book.title)}</a></h3>
+                                        <p class="book-author">${escapeHtml(book.author)}</p>
+                                        <div class="d-grid gap-2 mt-3">
+                                            <button type="button" class="btn btn-success btn-sm" data-read-id="${book.bookId}">📖 Đọc ngay trọn bộ</button>
+                                            <a href="#/book/${book.bookId}" class="btn btn-outline-secondary btn-sm">Xem chi tiết</a>
+                                        </div>
+                                    </div>
+                                </article>
+                            `;
+                        }).join("")}
+                    </div>
+                `}
+            </section>
+        `;
+
+        bindBookCardEvents();
+    }
+
     // =========================================================================
     // 4. CHI TIẾT SÁCH (#/book/:id) + ĐỌC THỬ + ĐÁNH GIÁ & BÌNH LUẬN
     // =========================================================================
@@ -925,6 +1090,8 @@
         const rating = BookHubAPI.getBookRating(book.bookId);
         const reviews = (state.reviews || []).filter(r => r.bookId === book.bookId);
         const user = BookHubAPI.getCurrentUser();
+        const isUnlocked = BookHubAPI.hasUnlockedBook(book.bookId);
+        const totalChapters = book.totalChapters || (book.sampleChapters || []).length || 1;
 
         appEl.innerHTML = `
             <section class="book-detail-page">
@@ -964,6 +1131,7 @@
                         <div class="detail-type">
                             <span>Loại sách</span>
                             <span class="book-type ${isPhysical ? "physical" : "ebook"}">${isPhysical ? "SÁCH GIẤY" : "E-BOOK"}</span>
+                            ${isUnlocked ? `<span class="unlocked-ebook-badge ms-2">🔓 Đã mở khóa trọn bộ (${totalChapters} chương)</span>` : `<span class="badge bg-light text-dark border ms-2">Miễn phí Chương 1/${totalChapters}</span>`}
                         </div>
 
                         <div class="detail-availability">
@@ -992,13 +1160,22 @@
                         </div>
 
                         <div class="detail-actions d-flex flex-wrap gap-2">
+                            ${isUnlocked ? `
+                                <button type="button" class="detail-add-button" id="openReaderBtn">📖 Đọc trọn bộ E-book (${totalChapters} chương)</button>
+                            ` : `
+                                <button type="button" class="detail-secondary-btn" id="openReaderBtn">📖 Đọc thử Chương 1 miễn phí</button>
+                            `}
+
+                            ${(!isUnlocked && !isPhysical) ? `
+                                <button type="button" class="detail-instant-btn" id="buyUnlockDetailBtn">⚡ Mua mở khóa ngay</button>
+                            ` : ""}
+
                             ${(!isPhysical || stock > 0) ? `
-                                <button type="button" class="detail-add-button" id="addToCartBtn"><span>＋</span> Thêm vào giỏ hàng</button>
+                                <button type="button" class="${isUnlocked ? "detail-secondary-btn" : "detail-add-button"}" id="addToCartBtn"><span>＋</span> Thêm vào giỏ</button>
                             ` : `
                                 <button type="button" class="detail-add-button" disabled>Sản phẩm đã hết hàng</button>
                             `}
 
-                            <button type="button" class="detail-secondary-btn" id="openReaderBtn">📖 Đọc thử E-book</button>
                             <button type="button" class="detail-secondary-btn ${isFav ? "is-fav" : ""}" id="detailFavBtn">
                                 ${isFav ? "♥ Đã thích" : "♡ Yêu thích"}
                             </button>
@@ -1055,6 +1232,7 @@
 
         document.getElementById("addToCartBtn")?.addEventListener("click", () => handleAddToCart(book.bookId, 1, true));
         document.getElementById("openReaderBtn")?.addEventListener("click", () => openReader(book.bookId));
+        document.getElementById("buyUnlockDetailBtn")?.addEventListener("click", () => buyAndUnlockEbook(book.bookId));
         document.getElementById("detailFavBtn")?.addEventListener("click", () => handleToggleFavorite(book.bookId, true));
 
         const picker = document.getElementById("starPicker");
@@ -1235,7 +1413,7 @@
         `;
     }
 
-    function renderCheckout(state) {
+    function renderCheckout(state, params) {
         setTitle("Xác nhận đặt hàng");
         const user = BookHubAPI.getCurrentUser();
         if (!user) {
@@ -1258,7 +1436,11 @@
         }
 
         let selectedVoucher = "";
-        let paymentMethod = "COD";
+        const isEbookOnly = items.every(i => String(i.bookType || "").toLowerCase() === "ebook");
+        const hasEbook = items.some(i => String(i.bookType || "").toLowerCase() === "ebook");
+        const preferVietQR = (params && String(params.get("pay") || "").toLowerCase() === "vietqr") || isEbookOnly;
+        let paymentMethod = preferVietQR ? "VietQR" : "COD";
+        const defaultAddress = user.address || (isEbookOnly ? "Giao bản E-book trực tuyến qua tài khoản BookHub" : "");
 
         appEl.innerHTML = `
             <div class="container mt-5 mb-5" style="max-width:860px;">
@@ -1271,9 +1453,9 @@
                             <div id="checkoutError" class="text-danger mb-3"></div>
 
                             <div class="mb-3">
-                                <label class="form-label" for="shippingAddress">Địa chỉ nhận hàng</label>
-                                <textarea id="shippingAddress" name="shippingAddress" class="form-control" rows="3" required
-                                          placeholder="Nhập địa chỉ nhận hàng">${escapeHtml(user.address || "")}</textarea>
+                                <label class="form-label" for="shippingAddress">${isEbookOnly ? "Ghi chú nhận E-book (giao trực tuyến)" : "Địa chỉ nhận hàng"}</label>
+                                <textarea id="shippingAddress" name="shippingAddress" class="form-control" rows="2" ${isEbookOnly ? "" : "required"}
+                                          placeholder="${isEbookOnly ? "Giao bản E-book trực tuyến qua tài khoản BookHub" : "Nhập địa chỉ nhận hàng"}">${escapeHtml(defaultAddress)}</textarea>
                             </div>
 
                             <div class="mb-3">
@@ -1294,16 +1476,16 @@
                                 <label class="form-label d-block">Phương thức thanh toán</label>
                                 <div class="d-flex flex-wrap gap-2">
                                     <label class="btn btn-outline-secondary flex-fill text-start">
-                                        <input type="radio" name="paymentMethod" value="COD" checked class="form-check-input me-2" />
+                                        <input type="radio" name="paymentMethod" value="COD" ${paymentMethod === "COD" ? "checked" : ""} class="form-check-input me-2" />
                                         💵 Thanh toán khi nhận hàng (COD)
                                     </label>
                                     <label class="btn btn-outline-secondary flex-fill text-start">
-                                        <input type="radio" name="paymentMethod" value="VietQR" class="form-check-input me-2" />
-                                        🏦 Chuyển khoản VietQR
+                                        <input type="radio" name="paymentMethod" value="VietQR" ${paymentMethod === "VietQR" ? "checked" : ""} class="form-check-input me-2" />
+                                        🏦 Chuyển khoản VietQR ${hasEbook ? "(Mở khóa ngay!)" : ""}
                                     </label>
                                 </div>
 
-                                <div id="vietqrSection" class="vietqr-box" style="display:none;">
+                                <div id="vietqrSection" class="vietqr-box" style="display:${paymentMethod === "VietQR" ? "flex" : "none"};">
                                     ${renderInlineQrSvg()}
                                     <div style="font-size:12px;">
                                         <div class="fw-bold mb-1">Chuyển khoản nhanh (Demo VietQR)</div>
@@ -1312,6 +1494,7 @@
                                         <div>Chủ TK: <strong>BOOKHUB STORE</strong></div>
                                         <div>Số tiền: <strong id="qrAmountText" class="text-success"></strong></div>
                                         <div>Nội dung: <strong>BOOKHUB ${escapeHtml(user.userId)}</strong></div>
+                                        ${hasEbook ? `<div class="mt-2 p-2 rounded" style="background:#dff2e6;color:#1f5c3e;font-weight:700;">⚡ Thanh toán VietQR sẽ MỞ KHÓA ĐỌC TRỌN BỘ E-BOOK NGAY LẬP TỨC!</div>` : ""}
                                     </div>
                                 </div>
                             </div>
@@ -1400,20 +1583,26 @@
         document.getElementById("checkoutForm").addEventListener("submit", async (e) => {
             e.preventDefault();
             const errEl = document.getElementById("checkoutError");
-            const address = document.getElementById("shippingAddress").value.trim();
+            const rawAddr = document.getElementById("shippingAddress").value.trim();
+            const address = rawAddr || (isEbookOnly ? "Giao bản E-book trực tuyến qua tài khoản BookHub" : "");
             if (!address) {
                 errEl.textContent = "Vui lòng nhập địa chỉ nhận hàng.";
                 return;
             }
             try {
-                const orderId = await BookHubAPI.checkout({
+                const result = await BookHubAPI.checkout({
                     shippingAddress: address,
                     voucherCode: selectedVoucher,
                     paymentMethod
                 });
-                showToast("success", `Đặt hàng thành công (#${orderId})!`);
-                setFlash("success", `Đặt hàng thành công! Mã đơn hàng #${orderId}.`);
-                navigate(`#/order/${orderId}`);
+                if (result.instantUnlocked) {
+                    showToast("success", `🎉 Đã mở khóa trọn bộ E-book (Đơn #${result.orderId})!`);
+                    setFlash("success", `Thanh toán VietQR thành công (#${result.orderId})! Toàn bộ các chương E-book đã được mở khóa — bấm "Đọc ngay trọn bộ" bên dưới!`);
+                } else {
+                    showToast("success", `Đặt hàng thành công (#${result.orderId})!`);
+                    setFlash("success", `Đặt hàng thành công! Mã đơn hàng #${result.orderId}.`);
+                }
+                navigate(`#/order/${result.orderId}`);
             } catch (err) {
                 errEl.textContent = err.message;
                 showToast("danger", err.message);
@@ -1510,14 +1699,21 @@
                         <tbody>
                             ${order.items.map(it => {
                                 const b = state.books.find(x => x.bookId === it.bookId);
-                                return `<tr><td>${escapeHtml(b ? b.title : `Sách #${it.bookId}`)}<div class="text-muted small">${escapeHtml(b ? b.author : "")}</div></td><td>${formatMoney(it.unitPrice)}</td><td>${it.quantity}</td><td class="fw-bold">${formatMoney(it.unitPrice * it.quantity)}</td></tr>`;
+                                const unlocked = BookHubAPI.hasUnlockedBook(it.bookId);
+                                return `<tr><td><strong>${escapeHtml(b ? b.title : `Sách #${it.bookId}`)}</strong><div class="text-muted small">${escapeHtml(b ? b.author : "")}</div>${unlocked ? `<button type="button" class="btn btn-success btn-sm mt-2 order-read-btn" data-read-id="${it.bookId}">📖 Đọc ngay trọn bộ</button>` : ""}</td><td>${formatMoney(it.unitPrice)}</td><td>${it.quantity}</td><td class="fw-bold">${formatMoney(it.unitPrice * it.quantity)}</td></tr>`;
                             }).join("")}
                         </tbody>
                     </table>
                 </div>
-                <a href="#/orders" class="btn btn-secondary">← Quay lại lịch sử đơn hàng</a>
+                <div class="d-flex flex-wrap gap-2">
+                    <a href="#/library" class="btn btn-success">📚 Mở Tủ E-book của tôi</a>
+                    <a href="#/orders" class="btn btn-secondary">← Quay lại lịch sử đơn hàng</a>
+                </div>
             </div>
         `;
+        appEl.querySelectorAll(".order-read-btn").forEach(btn => {
+            btn.addEventListener("click", () => openReader(Number(btn.getAttribute("data-read-id"))));
+        });
     }
 
     // =========================================================================
@@ -1875,7 +2071,10 @@
         if (!checkAdmin()) return;
         const editing = editBookId != null ? state.books.find(b => b.bookId === editBookId) : null;
         setTitle(editing ? "Sửa sách" : "Thêm sách mới");
-        const book = editing || { title: "", author: "", description: "", price: 100000, bookType: "Physical", stock: 10, imageUrl: "", categoryId: state.categories[0]?.categoryId || 1, publisher: "", pages: "", publishYear: 2026, featured: false, badge: "" };
+        const book = editing || { title: "", author: "", description: "", price: 100000, bookType: "Physical", stock: 10, imageUrl: "", categoryId: state.categories[0]?.categoryId || 1, publisher: "", pages: "", publishYear: 2026, featured: false, badge: "", sampleChapters: [{ title: "Chương 1: Giới thiệu (Miễn phí)", content: "" }, { title: "Chương 2: Nội dung chính", content: "" }] };
+        const initialChapters = Array.isArray(book.sampleChapters) && book.sampleChapters.length
+            ? book.sampleChapters.map(c => ({ title: c.title || "", content: c.content || c.preview || "" }))
+            : [{ title: "Chương 1: Giới thiệu", content: "" }];
 
         appEl.innerHTML = `
             <div class="container py-5" style="max-width:780px;">
@@ -1899,8 +2098,20 @@
                         <div class="col-md-6 mb-3"><label class="form-label">Danh mục</label><select name="categoryId" class="form-select" required>${state.categories.map(c => `<option value="${c.categoryId}" ${Number(book.categoryId) === c.categoryId ? "selected" : ""}>${escapeHtml(c.categoryName)}</option>`).join("")}</select></div>
                         <div class="col-md-6 mb-3"><label class="form-label">Nhãn nổi bật</label><input name="badge" class="form-control" placeholder="BÁN CHẠY, MỚI..." value="${escapeHtml(book.badge || "")}" /></div>
                     </div>
-                    <div class="form-check mb-4"><input type="checkbox" id="bfFeatured" name="featured" class="form-check-input" ${book.featured ? "checked" : ""} /><label class="form-check-label" for="bfFeatured">Hiển thị ở mục Sách nổi bật trang chủ</label></div>
-                    <button type="submit" class="btn btn-success px-4">Lưu sách</button>
+                    <div class="form-check mb-3"><input type="checkbox" id="bfFeatured" name="featured" class="form-check-input" ${book.featured ? "checked" : ""} /><label class="form-check-label" for="bfFeatured">Hiển thị ở mục Sách nổi bật trang chủ</label></div>
+
+                    <div class="chapter-editor-wrap mb-4">
+                        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+                            <div>
+                                <h5 class="mb-0" style="font-family:'Playfair Display',serif;">Nội dung các chương E-book</h5>
+                                <small class="text-muted">Chương 1 luôn mở miễn phí để đọc thử · Từ Chương 2 trở đi tự động khóa Paywall (mở khóa ngay khi mua qua VietQR).</small>
+                            </div>
+                            <button type="button" class="btn btn-outline-success btn-sm" id="addChapterEditorBtn">+ Thêm chương</button>
+                        </div>
+                        <div id="chapterEditorList"></div>
+                    </div>
+
+                    <button type="submit" class="btn btn-success px-4">Lưu sách &amp; chương E-book</button>
                     <a href="#/admin/books" class="btn btn-outline-secondary px-4 ms-2">Quay lại</a>
                 </form>
             </div>
@@ -1911,10 +2122,48 @@
         bt.addEventListener("change", sync);
         sync();
 
+        const chapterListEl = document.getElementById("chapterEditorList");
+        let editorChapters = initialChapters.map(c => ({ ...c }));
+
+        function renderChapterEditor() {
+            chapterListEl.innerHTML = editorChapters.map((ch, idx) => `
+                <div class="chapter-editor-item" data-idx="${idx}">
+                    <div class="d-flex justify-content-between align-items-center mb-2">
+                        <strong class="small">${idx === 0 ? "★ Chương 1 (Miễn phí đọc thử)" : `🔒 Chương ${idx + 1} (Khóa Paywall)`}</strong>
+                        ${editorChapters.length > 1 ? `<button type="button" class="btn btn-outline-danger btn-sm py-0 px-2 remove-ch-btn" data-idx="${idx}">Xóa</button>` : ""}
+                    </div>
+                    <input type="text" class="form-control form-control-sm mb-2 ch-title-input" data-idx="${idx}" value="${escapeHtml(ch.title)}" placeholder="Tiêu đề chương" />
+                    <textarea class="form-control form-control-sm ch-content-input" data-idx="${idx}" rows="4" placeholder="Nhập nội dung chương (có thể cách đoạn bằng dòng trống)...">${escapeHtml(ch.content)}</textarea>
+                </div>
+            `).join("");
+
+            chapterListEl.querySelectorAll(".ch-title-input").forEach(inp => {
+                inp.addEventListener("input", () => { editorChapters[Number(inp.dataset.idx)].title = inp.value; });
+            });
+            chapterListEl.querySelectorAll(".ch-content-input").forEach(ta => {
+                ta.addEventListener("input", () => { editorChapters[Number(ta.dataset.idx)].content = ta.value; });
+            });
+            chapterListEl.querySelectorAll(".remove-ch-btn").forEach(btn => {
+                btn.addEventListener("click", () => {
+                    editorChapters.splice(Number(btn.dataset.idx), 1);
+                    renderChapterEditor();
+                });
+            });
+        }
+        renderChapterEditor();
+
+        document.getElementById("addChapterEditorBtn").addEventListener("click", () => {
+            editorChapters.push({ title: `Chương ${editorChapters.length + 1}: Tiêu đề mới`, content: "" });
+            renderChapterEditor();
+        });
+
         document.getElementById("adminBookForm").addEventListener("submit", async (e) => {
             e.preventDefault();
             const fd = new FormData(e.target);
             const bookType = fd.get("bookType").toString();
+            const cleanedChapters = editorChapters
+                .map((c, i) => ({ title: String(c.title || `Chương ${i + 1}`).trim(), content: String(c.content || "").trim() }))
+                .filter(c => c.title || c.content);
             try {
                 await BookHubAPI.saveBook({
                     title: fd.get("title").toString().trim(),
@@ -1929,7 +2178,8 @@
                     imageUrl: fd.get("imageUrl").toString().trim(),
                     categoryId: Number(fd.get("categoryId")),
                     badge: fd.get("badge").toString().trim(),
-                    featured: document.getElementById("bfFeatured").checked
+                    featured: document.getElementById("bfFeatured").checked,
+                    sampleChapters: cleanedChapters
                 }, editBookId);
                 showToast("success", editing ? "Đã cập nhật sách!" : "Đã thêm sách mới!");
                 navigate("#/admin/books");
@@ -2162,9 +2412,10 @@
         if (path === "/" || path === "") renderHome(state);
         else if (path === "/books") renderBooks(state, params);
         else if (path === "/favorites") renderFavorites(state);
+        else if (path === "/library") renderLibrary(state);
         else if ((m = path.match(/^\/book\/(\d+)$/))) renderBookDetail(state, Number(m[1]));
         else if (path === "/cart") renderCart(state);
-        else if (path === "/checkout") renderCheckout(state);
+        else if (path === "/checkout") renderCheckout(state, params);
         else if (path === "/orders") renderMyOrders(state);
         else if ((m = path.match(/^\/order\/(\d+)$/))) renderOrderDetail(state, Number(m[1]));
         else if (path === "/login") renderLogin();
