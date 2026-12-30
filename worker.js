@@ -605,8 +605,18 @@ async function handleRestApi(request, db, url, subPath) {
     const bookType = url.searchParams.get("bookType");
     const sort = url.searchParams.get("sort");
 
-    let sql = `SELECT b.book_id, b.title, b.author, b.description, b.price, b.stock, b.image_url, b.category_id, b.book_type, b.created_at, c.category_name
-               FROM books b LEFT JOIN categories c ON b.category_id = c.category_id WHERE 1=1`;
+    let sql = `SELECT b.book_id, b.title, b.author, b.description, b.price, b.stock, b.image_url, b.category_id, b.book_type,
+                      b.featured, b.badge, b.publisher, b.pages, b.publish_year, b.sold_count, b.created_at,
+                      c.category_name,
+                      COALESCE(r.avg_rating, 0) AS avg_rating,
+                      COALESCE(r.review_count, 0) AS review_count
+               FROM books b
+               LEFT JOIN categories c ON b.category_id = c.category_id
+               LEFT JOIN (
+                 SELECT book_id, ROUND(AVG(rating), 1) AS avg_rating, COUNT(*) AS review_count
+                 FROM reviews GROUP BY book_id
+               ) r ON b.book_id = r.book_id
+               WHERE 1=1`;
     const binds = [];
     if (kw) {
       sql += " AND (b.title LIKE ? OR b.author LIKE ?)";
@@ -622,18 +632,135 @@ async function handleRestApi(request, db, url, subPath) {
     }
     if (sort === "price_asc") sql += " ORDER BY b.price ASC, b.book_id DESC";
     else if (sort === "price_desc") sql += " ORDER BY b.price DESC, b.book_id DESC";
+    else if (sort === "bestseller") sql += " ORDER BY b.sold_count DESC, b.book_id DESC";
     else sql += " ORDER BY b.book_id DESC";
 
     const res = await db.prepare(sql).bind(...binds).all();
     return json(res.results || []);
   }
   if ((m = subPath.match(/^\/books\/(\d+)$/)) && method === "GET") {
+    const bookId = Number(m[1]);
+    const userIdParam = url.searchParams.get("userId");
     const row = await db.prepare(
-      `SELECT b.book_id, b.title, b.author, b.description, b.price, b.stock, b.image_url, b.category_id, b.book_type, b.created_at, c.category_name
+      `SELECT b.book_id, b.title, b.author, b.description, b.price, b.stock, b.image_url, b.category_id, b.book_type,
+              b.featured, b.badge, b.publisher, b.pages, b.publish_year, b.sold_count, b.sample_chapters_json, b.created_at,
+              c.category_name
        FROM books b LEFT JOIN categories c ON b.category_id = c.category_id WHERE b.book_id = ?`
-    ).bind(Number(m[1])).first();
+    ).bind(bookId).first();
     if (!row) return json({ error: "Không tìm thấy sách" }, 404);
-    return json(row);
+
+    let owned = false;
+    if (userIdParam && Number(userIdParam)) {
+      const uidNum = Number(userIdParam);
+      const userRow = await db.prepare("SELECT role FROM users WHERE user_id = ?").bind(uidNum).first();
+      if (userRow && userRow.role === "Admin") {
+        owned = true;
+      } else {
+        const [ue, ordOwn] = await db.batch([
+          db.prepare("SELECT 1 AS ok FROM user_ebooks WHERE user_id = ? AND book_id = ? LIMIT 1").bind(uidNum, bookId),
+          db.prepare(`SELECT 1 AS ok FROM order_items oi JOIN orders o ON oi.order_id = o.order_id
+                      WHERE o.user_id = ? AND oi.book_id = ? AND o.status != 'Đã hủy'
+                        AND (o.status = 'Hoàn thành' OR lower(o.payment_method) = 'vietqr') LIMIT 1`).bind(uidNum, bookId)
+        ]);
+        owned = Boolean((ue.results && ue.results.length) || (ordOwn.results && ordOwn.results.length));
+      }
+    }
+
+    let rawChapters = [];
+    try {
+      const parsed = JSON.parse(row.sample_chapters_json || "[]");
+      if (Array.isArray(parsed)) rawChapters = parsed;
+    } catch {
+      rawChapters = [];
+    }
+    const isEbook = String(row.book_type || "").toLowerCase() === "ebook";
+    const chapters = rawChapters.map((ch, idx) => {
+      const locked = isEbook && !owned && idx > 0;
+      return {
+        title: String(ch?.title || `Chương ${idx + 1}`),
+        content: locked ? "" : String(ch?.content || ""),
+        locked
+      };
+    });
+
+    const revRes = await db.prepare(
+      "SELECT review_id, book_id, user_id, user_name, rating, comment, created_at FROM reviews WHERE book_id = ? ORDER BY review_id DESC"
+    ).bind(bookId).all();
+    const reviews = revRes.results || [];
+    const reviewCount = reviews.length;
+    const avgRating = reviewCount
+      ? Math.round((reviews.reduce((s, r) => s + Number(r.rating || 0), 0) / reviewCount) * 10) / 10
+      : 0;
+
+    const { sample_chapters_json: _sc, ...safeBook } = row;
+    return json({
+      ...safeBook,
+      owned,
+      chapters,
+      reviews,
+      avg_rating: avgRating,
+      review_count: reviewCount
+    });
+  }
+
+  // E-BOOKS LIBRARY
+  if ((m = subPath.match(/^\/ebooks\/(\d+)$/)) && method === "GET") {
+    const uid = Number(m[1]);
+    const userRow = await db.prepare("SELECT role FROM users WHERE user_id = ?").bind(uid).first();
+    if (!userRow) return json([]);
+    let res;
+    if (userRow.role === "Admin") {
+      res = await db.prepare(
+        `SELECT b.book_id, b.title, b.author, b.description, b.price, b.image_url, b.category_id, b.book_type,
+                b.publisher, b.pages, b.publish_year, b.sold_count, b.badge, c.category_name
+         FROM books b LEFT JOIN categories c ON b.category_id = c.category_id
+         WHERE lower(b.book_type) = 'ebook' ORDER BY b.book_id DESC`
+      ).all();
+    } else {
+      res = await db.prepare(
+        `SELECT DISTINCT b.book_id, b.title, b.author, b.description, b.price, b.image_url, b.category_id, b.book_type,
+                b.publisher, b.pages, b.publish_year, b.sold_count, b.badge, c.category_name
+         FROM books b
+         LEFT JOIN categories c ON b.category_id = c.category_id
+         WHERE lower(b.book_type) = 'ebook' AND (
+           b.book_id IN (SELECT book_id FROM user_ebooks WHERE user_id = ?)
+           OR b.book_id IN (
+             SELECT oi.book_id FROM order_items oi JOIN orders o ON oi.order_id = o.order_id
+             WHERE o.user_id = ? AND o.status != 'Đã hủy' AND (o.status = 'Hoàn thành' OR lower(o.payment_method) = 'vietqr')
+           )
+         )
+         ORDER BY b.book_id DESC`
+      ).bind(uid, uid).all();
+    }
+    return json(res.results || []);
+  }
+
+  // REVIEWS
+  if (subPath === "/reviews" && method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const bookId = Number(body.book_id);
+    const userId = body.user_id ? Number(body.user_id) : null;
+    const userName = String(body.user_name || "Độc giả BookHub").trim();
+    const rating = Math.round(Number(body.rating));
+    const comment = String(body.comment || "").trim();
+    if (!bookId || !Number.isFinite(rating) || rating < 1 || rating > 5 || !comment) {
+      return json({ error: "Vui lòng chọn số sao (1-5) và nhập nội dung đánh giá." }, 400);
+    }
+    const exists = await db.prepare("SELECT book_id FROM books WHERE book_id = ?").bind(bookId).first();
+    if (!exists) return json({ error: "Không tìm thấy sách để đánh giá." }, 404);
+    const out = await db.prepare(
+      "INSERT INTO reviews (book_id, user_id, user_name, rating, comment) VALUES (?, ?, ?, ?, ?)"
+    ).bind(bookId, userId, userName, rating, comment).run();
+    return json({
+      message: "Đã gửi đánh giá thành công!",
+      review_id: out.meta?.last_row_id,
+      book_id: bookId,
+      user_id: userId,
+      user_name: userName,
+      rating,
+      comment,
+      created_at: new Date().toISOString()
+    }, 201);
   }
   if (subPath === "/books" && method === "POST") {
     const body = await request.json().catch(() => ({}));
@@ -723,10 +850,19 @@ async function handleRestApi(request, db, url, subPath) {
     const body = await request.json().catch(() => ({}));
     const uid = Number(body.user_id);
     const bid = Number(body.book_id);
-    const qty = Math.max(1, Number(body.quantity) || 1);
-    await db.prepare(
-      "INSERT INTO carts (user_id, book_id, quantity) VALUES (?, ?, ?) ON CONFLICT(user_id, book_id) DO UPDATE SET quantity = quantity + excluded.quantity"
-    ).bind(uid, bid, qty).run();
+    const bookRow = await db.prepare("SELECT book_type FROM books WHERE book_id = ?").bind(bid).first();
+    if (!bookRow) return json({ error: "Không tìm thấy sách." }, 404);
+    const isEbook = String(bookRow.book_type || "").toLowerCase() === "ebook";
+    if (isEbook) {
+      await db.prepare(
+        "INSERT INTO carts (user_id, book_id, quantity) VALUES (?, ?, 1) ON CONFLICT(user_id, book_id) DO UPDATE SET quantity = 1"
+      ).bind(uid, bid).run();
+    } else {
+      const qty = Math.max(1, Number(body.quantity) || 1);
+      await db.prepare(
+        "INSERT INTO carts (user_id, book_id, quantity) VALUES (?, ?, ?) ON CONFLICT(user_id, book_id) DO UPDATE SET quantity = quantity + excluded.quantity"
+      ).bind(uid, bid, qty).run();
+    }
     return json({ message: "Đã thêm vào giỏ hàng" }, 201);
   }
   if (subPath === "/carts/update" && method === "PUT") {
