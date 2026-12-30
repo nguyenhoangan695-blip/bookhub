@@ -1780,18 +1780,6 @@
                                     <button type="submit" class="btn btn-success w-100 py-2">Đăng nhập</button>
                                 </form>
 
-                                <div class="alert alert-info mt-4 mb-0" style="font-size:12px;">
-                                    <strong>Tài khoản demo có sẵn:</strong>
-                                    <div class="mt-2 d-flex flex-column gap-2">
-                                        <button type="button" class="btn btn-outline-success btn-sm text-start" id="fillAdminBtn">
-                                            Admin: <strong>admin@bookhub.vn</strong> / 123456
-                                        </button>
-                                        <button type="button" class="btn btn-outline-primary btn-sm text-start" id="fillMemberBtn">
-                                            Member: <strong>nva@gmail.com</strong> / 123456
-                                        </button>
-                                    </div>
-                                </div>
-
                                 <p class="text-center mt-4 mb-0">Chưa có tài khoản? <a href="#/register" class="fw-semibold">Đăng ký ngay</a></p>
                             </div>
                         </div>
@@ -1802,8 +1790,6 @@
 
         const emailEl = document.getElementById("loginEmail");
         const passEl = document.getElementById("loginPassword");
-        document.getElementById("fillAdminBtn").addEventListener("click", () => { emailEl.value = "admin@bookhub.vn"; passEl.value = "123456"; });
-        document.getElementById("fillMemberBtn").addEventListener("click", () => { emailEl.value = "nva@gmail.com"; passEl.value = "123456"; });
 
         document.getElementById("loginForm").addEventListener("submit", async (e) => {
             e.preventDefault();
