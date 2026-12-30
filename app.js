@@ -291,11 +291,13 @@
                 <div>
                     <a href="#/book/${it.book.bookId}" class="drawer-item-title drawer-nav-link">${escapeHtml(it.book.title)}</a>
                     <div class="drawer-item-price">${formatMoney(it.book.price)}</div>
-                    <div class="drawer-qty">
-                        <button type="button" class="drawer-qty-btn" data-book-id="${it.book.bookId}" data-next="${it.quantity - 1}">−</button>
-                        <span>${it.quantity}</span>
-                        <button type="button" class="drawer-qty-btn" data-book-id="${it.book.bookId}" data-next="${it.quantity + 1}">+</button>
-                    </div>
+                    ${isPhysicalBook(it.book) ? `
+                        <div class="drawer-qty">
+                            <button type="button" class="drawer-qty-btn" data-book-id="${it.book.bookId}" data-next="${it.quantity - 1}">−</button>
+                            <span>${it.quantity}</span>
+                            <button type="button" class="drawer-qty-btn" data-book-id="${it.book.bookId}" data-next="${it.quantity + 1}">+</button>
+                        </div>
+                    ` : `<span class="badge bg-light text-dark border mt-1">1 bản (E-book)</span>`}
                 </div>
                 <button type="button" class="drawer-remove-btn" data-book-id="${it.book.bookId}" title="Xóa">✕</button>
             </div>
@@ -579,9 +581,11 @@
                     <button type="button" class="card-fav-btn ${isFav ? "is-fav" : ""}" data-fav-id="${book.bookId}" title="Yêu thích">
                         ${isFav ? "♥" : "♡"}
                     </button>
-                    <button type="button" class="ebook-preview-chip" data-read-id="${book.bookId}">
-                        📖 Đọc thử
-                    </button>
+                    ${!isPhysical ? `
+                        <button type="button" class="ebook-preview-chip" data-read-id="${book.bookId}">
+                            📖 Đọc thử
+                        </button>
+                    ` : ""}
                 </div>
 
                 <div class="book-card-content">
@@ -593,15 +597,15 @@
 
                     <div class="bh-rating-line">
                         ${renderStars(rating.count ? rating.avg : 5)}
-                        <span>${rating.count ? `${rating.avg} (${rating.count})` : `Đã bán ${book.soldCount || 0}`}</span>
+                        <span>${rating.count ? `${rating.avg} (${rating.count})` : "Chưa có đánh giá"}</span>
                     </div>
 
                     <div class="book-stock">
                         ${isPhysical
                             ? (stock > 0
-                                ? `<span class="stock-available">Còn ${stock} cuốn · Bán ${book.soldCount || 0}</span>`
+                                ? `<span class="stock-available">Còn ${stock} cuốn · Đã bán ${book.soldCount || 0}</span>`
                                 : `<span class="stock-unavailable">Hết hàng</span>`)
-                            : `<span class="stock-available">E-book · Bán ${book.soldCount || 0}</span>`
+                            : `<span class="stock-available">E-book · Đã bán ${book.soldCount || 0}</span>`
                         }
                     </div>
 
@@ -767,16 +771,16 @@
                                                 style="${isFav ? "color:#b65d53;" : ""}">
                                             ${isFav ? "♥" : "♡"}
                                         </button>
-                                        <button type="button" class="ebook-preview-chip" data-read-id="${book.bookId}">📖 Đọc thử</button>
+                                        ${!isPhysicalBook(book) ? `<button type="button" class="ebook-preview-chip" data-read-id="${book.bookId}">📖 Đọc thử</button>` : ""}
                                     </div>
                                     <div class="product-info">
                                         <span class="product-category">${escapeHtml(catName)}</span>
                                         <h3><a href="#/book/${book.bookId}">${escapeHtml(book.title)}</a></h3>
                                         <p>${escapeHtml(book.author)}</p>
                                         <div class="product-price"><strong>${formatMoneyShort(book.price)}</strong><span>★★★★★</span></div>
-                                        <div class="d-flex gap-2">
-                                            <a href="#/book/${book.bookId}" class="add-cart flex-grow-1 justify-content-center">Xem sách <span>↗</span></a>
-                                            <button type="button" class="quick-add-btn" style="height:auto;" data-add-id="${book.bookId}">+ Giỏ</button>
+                                        <div class="home-card-actions">
+                                            <a href="#/book/${book.bookId}" class="add-cart">Xem sách <span>↗</span></a>
+                                            <button type="button" class="quick-add-btn" data-add-id="${book.bookId}">+ Giỏ</button>
                                         </div>
                                     </div>
                                 </article>
@@ -1047,10 +1051,10 @@
                                         <a href="#/book/${book.bookId}" class="book-cover">
                                             <img src="${escapeHtml(img)}" alt="${escapeHtml(book.title)}" loading="lazy"
                                                  onerror="this.onerror=null;this.src='${PLACEHOLDER_SM}';" />
-                                            <span class="library-card-badge">🔓 TRỌN BỘ ${totalCh} CHƯƠNG</span>
                                         </a>
                                     </div>
                                     <div class="book-card-content">
+                                        <span class="library-card-badge">🔓 TRỌN BỘ ${totalCh} CHƯƠNG</span>
                                         <span class="book-category">${escapeHtml(catName)}</span>
                                         <h3><a href="#/book/${book.bookId}">${escapeHtml(book.title)}</a></h3>
                                         <p class="book-author">${escapeHtml(book.author)}</p>
@@ -1131,7 +1135,7 @@
                         <div class="detail-type">
                             <span>Loại sách</span>
                             <span class="book-type ${isPhysical ? "physical" : "ebook"}">${isPhysical ? "SÁCH GIẤY" : "E-BOOK"}</span>
-                            ${isUnlocked ? `<span class="unlocked-ebook-badge ms-2">🔓 Đã mở khóa trọn bộ (${totalChapters} chương)</span>` : `<span class="badge bg-light text-dark border ms-2">Miễn phí Chương 1/${totalChapters}</span>`}
+                            ${!isPhysical ? (isUnlocked ? `<span class="unlocked-ebook-badge ms-2">🔓 Đã mở khóa trọn bộ (${totalChapters} chương)</span>` : `<span class="badge bg-light text-dark border ms-2">Miễn phí Chương 1/${totalChapters}</span>`) : ""}
                         </div>
 
                         <div class="detail-availability">
@@ -1160,18 +1164,18 @@
                         </div>
 
                         <div class="detail-actions d-flex flex-wrap gap-2">
-                            ${isUnlocked ? `
+                            ${!isPhysical ? (isUnlocked ? `
                                 <button type="button" class="detail-add-button" id="openReaderBtn">📖 Đọc trọn bộ E-book (${totalChapters} chương)</button>
                             ` : `
                                 <button type="button" class="detail-secondary-btn" id="openReaderBtn">📖 Đọc thử Chương 1 miễn phí</button>
-                            `}
+                            `) : ""}
 
                             ${(!isUnlocked && !isPhysical) ? `
                                 <button type="button" class="detail-instant-btn" id="buyUnlockDetailBtn">⚡ Mua mở khóa ngay</button>
                             ` : ""}
 
                             ${(!isPhysical || stock > 0) ? `
-                                <button type="button" class="${isUnlocked ? "detail-secondary-btn" : "detail-add-button"}" id="addToCartBtn"><span>＋</span> Thêm vào giỏ</button>
+                                <button type="button" class="${!isPhysical && isUnlocked ? "detail-secondary-btn" : "detail-add-button"}" id="addToCartBtn"><span>＋</span> Thêm vào giỏ</button>
                             ` : `
                                 <button type="button" class="detail-add-button" disabled>Sản phẩm đã hết hàng</button>
                             `}
@@ -1325,10 +1329,12 @@
                                         </td>
                                         <td>${formatMoney(item.book.price)}</td>
                                         <td>
-                                            <form class="d-flex gap-1 cart-update-form" data-book-id="${item.book.bookId}">
-                                                <input type="number" name="quantity" value="${item.quantity}" min="0" class="form-control form-control-sm" />
-                                                <button type="submit" class="btn btn-outline-primary btn-sm">Lưu</button>
-                                            </form>
+                                            ${isPhysicalBook(item.book) ? `
+                                                <form class="d-flex gap-1 cart-update-form" data-book-id="${item.book.bookId}">
+                                                    <input type="number" name="quantity" value="${item.quantity}" min="0" class="form-control form-control-sm" />
+                                                    <button type="submit" class="btn btn-outline-primary btn-sm">Lưu</button>
+                                                </form>
+                                            ` : `<span class="badge bg-light text-dark border">1 bản (E-book)</span>`}
                                         </td>
                                         <td class="fw-bold">${formatMoney(item.book.price * item.quantity)}</td>
                                         <td><button type="button" class="btn btn-danger btn-sm cart-remove-btn" data-book-id="${item.book.bookId}">Xóa</button></td>
@@ -1413,6 +1419,11 @@
         `;
     }
 
+    function getVietQrUrl(amount, userId) {
+        const cleanAmt = Math.max(0, Math.round(Number(amount) || 0));
+        return `https://img.vietqr.io/image/MB-099988886868-compact2.png?amount=${cleanAmt}&addInfo=${encodeURIComponent("BOOKHUB " + userId)}&accountName=BOOKHUB%20STORE`;
+    }
+
     function renderCheckout(state, params) {
         setTitle("Xác nhận đặt hàng");
         const user = BookHubAPI.getCurrentUser();
@@ -1440,7 +1451,7 @@
         const hasEbook = items.some(i => String(i.bookType || "").toLowerCase() === "ebook");
         const preferVietQR = (params && String(params.get("pay") || "").toLowerCase() === "vietqr") || isEbookOnly;
         let paymentMethod = preferVietQR ? "VietQR" : "COD";
-        const defaultAddress = user.address || (isEbookOnly ? "Giao bản E-book trực tuyến qua tài khoản BookHub" : "");
+        const defaultAddress = isEbookOnly ? "Giao bản E-book trực tuyến qua tài khoản BookHub" : (user.address || "");
 
         appEl.innerHTML = `
             <div class="container mt-5 mb-5" style="max-width:860px;">
@@ -1475,10 +1486,12 @@
                             <div class="mb-4">
                                 <label class="form-label d-block">Phương thức thanh toán</label>
                                 <div class="d-flex flex-wrap gap-2">
-                                    <label class="btn btn-outline-secondary flex-fill text-start">
-                                        <input type="radio" name="paymentMethod" value="COD" ${paymentMethod === "COD" ? "checked" : ""} class="form-check-input me-2" />
-                                        💵 Thanh toán khi nhận hàng (COD)
-                                    </label>
+                                    ${!isEbookOnly ? `
+                                        <label class="btn btn-outline-secondary flex-fill text-start">
+                                            <input type="radio" name="paymentMethod" value="COD" ${paymentMethod === "COD" ? "checked" : ""} class="form-check-input me-2" />
+                                            💵 Thanh toán khi nhận hàng (COD)
+                                        </label>
+                                    ` : ""}
                                     <label class="btn btn-outline-secondary flex-fill text-start">
                                         <input type="radio" name="paymentMethod" value="VietQR" ${paymentMethod === "VietQR" ? "checked" : ""} class="form-check-input me-2" />
                                         🏦 Chuyển khoản VietQR ${hasEbook ? "(Mở khóa ngay!)" : ""}
@@ -1486,9 +1499,12 @@
                                 </div>
 
                                 <div id="vietqrSection" class="vietqr-box" style="display:${paymentMethod === "VietQR" ? "flex" : "none"};">
-                                    ${renderInlineQrSvg()}
+                                    <div id="vietqrImgWrap">
+                                        <img id="vietqrImage" src="${getVietQrUrl(0, user.userId)}" alt="Mã VietQR chuyển khoản" />
+                                        <div id="vietqrFallback" style="display:none;">${renderInlineQrSvg()}</div>
+                                    </div>
                                     <div style="font-size:12px;">
-                                        <div class="fw-bold mb-1">Chuyển khoản nhanh (Demo VietQR)</div>
+                                        <div class="fw-bold mb-1">Quét mã VietQR chuyển khoản nhanh</div>
                                         <div>Ngân hàng: <strong>MB Bank</strong></div>
                                         <div>Số tài khoản: <strong>0999 8888 6868</strong></div>
                                         <div>Chủ TK: <strong>BOOKHUB STORE</strong></div>
@@ -1531,6 +1547,15 @@
         const voucherMsg = document.getElementById("voucherMsg");
         const qrSection = document.getElementById("vietqrSection");
         const qrAmountText = document.getElementById("qrAmountText");
+        const qrImage = document.getElementById("vietqrImage");
+        const qrFallback = document.getElementById("vietqrFallback");
+
+        if (qrImage && qrFallback) {
+            qrImage.addEventListener("error", () => {
+                qrImage.style.display = "none";
+                qrFallback.style.display = "block";
+            });
+        }
 
         function updateTotalsUI() {
             const t = window.calculateBookHubTotals(items, selectedVoucher);
@@ -1552,6 +1577,11 @@
                 </div>
             `;
             qrAmountText.textContent = formatMoney(t.totalAmount);
+            if (qrImage) {
+                qrImage.style.display = "block";
+                if (qrFallback) qrFallback.style.display = "none";
+                qrImage.src = getVietQrUrl(t.totalAmount, user.userId);
+            }
             appEl.querySelectorAll(".voucher-pill").forEach(p => {
                 p.classList.toggle("active", p.getAttribute("data-code") === t.appliedVoucher);
             });
@@ -1720,6 +1750,12 @@
     // 8. ĐĂNG NHẬP / ĐĂNG KÝ / HỒ SƠ
     // =========================================================================
     function renderLogin() {
+        const existingUser = BookHubAPI.getCurrentUser();
+        if (existingUser) {
+            showToast("info", `Bạn đã đăng nhập tài khoản ${existingUser.fullName}.`);
+            navigate("#/profile");
+            return;
+        }
         setTitle("Đăng nhập");
         appEl.innerHTML = `
             <div class="container py-5">
@@ -1782,6 +1818,12 @@
     }
 
     function renderRegister() {
+        const existingUser = BookHubAPI.getCurrentUser();
+        if (existingUser) {
+            showToast("info", `Bạn đã đăng nhập tài khoản ${existingUser.fullName}.`);
+            navigate("#/profile");
+            return;
+        }
         setTitle("Đăng ký tài khoản");
         appEl.innerHTML = `
             <div class="container py-5">
@@ -2405,6 +2447,8 @@
     function render() {
         const { path, params } = parseHash();
         closeAccountMenus();
+        closeCartDrawer();
+        closeReader();
         const state = updateHeader(path);
         if (!state) return;
 
