@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 400" role="img" aria-label="Bìa sách mặc định BookHub">
+  <rect width="300" height="400" fill="#efe9dc"/>
+  <rect x="24" y="24" width="252" height="352" rx="14" fill="#26332b"/>
+  <rect x="38" y="38" width="224" height="324" rx="10" fill="none" stroke="#bd7655" stroke-width="2" stroke-dasharray="6 4"/>
+  <circle cx="150" cy="145" r="42" fill="#bd7655" opacity="0.22"/>
+  <text x="150" y="158" text-anchor="middle" fill="#f7f4ee" font-family="Georgia, serif" font-size="42" font-weight="bold">B.</text>
+  <text x="150" y="232" text-anchor="middle" fill="#f7f4ee" font-family="Georgia, serif" font-size="22" font-weight="bold">bookhub</text>
+  <text x="150" y="266" text-anchor="middle" fill="#d5cab7" font-family="Arial, sans-serif" font-size="13">Chưa có ảnh bìa</text>
+  <text x="150" y="328" text-anchor="middle" fill="#bd7655" font-family="Arial, sans-serif" font-size="11" letter-spacing="2">BOOKHUB COLLECTION</text>
+</svg>
