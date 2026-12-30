@@ -203,7 +203,7 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    if (!path.startsWith("/api/")) {
+    if (!path.startsWith("/api/") && !path.startsWith("/rest/")) {
       return env.ASSETS.fetch(request);
     }
 
@@ -219,6 +219,10 @@ export default {
 
     try {
       await ensureDb(db);
+
+      if (path.startsWith("/rest/")) {
+        return await handleRestApi(request, db, url, path.slice(5));
+      }
 
       // GET /api/bootstrap?userId=...
       if (path === "/api/bootstrap" && request.method === "GET") {
@@ -534,3 +538,305 @@ export default {
     }
   }
 };
+
+
+// ============================================================================
+// /rest/* — Compatibility Layer cho Bản React + Vite (/react/) dùng chung D1
+// ============================================================================
+async function sha256Hex(raw) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(raw)));
+  return "sha256:" + [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function verifyD1Password(raw, stored) {
+  if (!stored) return false;
+  if (String(stored).startsWith("sha256:")) {
+    return (await sha256Hex(raw)) === stored;
+  }
+  return String(raw) === String(stored);
+}
+
+async function handleRestApi(request, db, url, subPath) {
+  const method = request.method;
+  let m;
+
+  // Health
+  if (subPath === "/health" && method === "GET") {
+    await db.prepare("SELECT 1 AS ok").first();
+    return json({ status: "ok", db: true, mode: "d1" });
+  }
+
+  // CATEGORIES
+  if (subPath === "/categories" && method === "GET") {
+    const res = await db.prepare("SELECT category_id, category_name, description FROM categories ORDER BY category_id ASC").all();
+    return json(res.results || []);
+  }
+  if (subPath === "/categories" && method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const name = String(body.category_name || "").trim();
+    if (!name) return json({ error: "Tên danh mục không được để trống." }, 400);
+    const out = await db.prepare("INSERT INTO categories (category_name, description) VALUES (?, ?)")
+      .bind(name, String(body.description || "").trim()).run();
+    return json({ message: "Thêm danh mục thành công", category_id: out.meta?.last_row_id }, 201);
+  }
+  if ((m = subPath.match(/^\/categories\/(\d+)$/)) && method === "PUT") {
+    const body = await request.json().catch(() => ({}));
+    const name = String(body.category_name || "").trim();
+    if (!name) return json({ error: "Tên danh mục không được để trống." }, 400);
+    await db.prepare("UPDATE categories SET category_name = ?, description = ? WHERE category_id = ?")
+      .bind(name, String(body.description || "").trim(), Number(m[1])).run();
+    return json({ message: "Cập nhật danh mục thành công" });
+  }
+  if ((m = subPath.match(/^\/categories\/(\d+)$/)) && method === "DELETE") {
+    const used = await db.prepare("SELECT COUNT(*) AS cnt FROM books WHERE category_id = ?").bind(Number(m[1])).first();
+    if (Number(used?.cnt || 0) > 0) return json({ error: "Không thể xóa danh mục đang có sách." }, 409);
+    await db.prepare("DELETE FROM categories WHERE category_id = ?").bind(Number(m[1])).run();
+    return json({ message: "Xóa danh mục thành công" });
+  }
+
+  // BOOKS
+  if (subPath === "/books" && method === "GET") {
+    const kw = (url.searchParams.get("keyword") || "").trim();
+    const catId = url.searchParams.get("categoryId");
+    const bookType = url.searchParams.get("bookType");
+    const sort = url.searchParams.get("sort");
+
+    let sql = `SELECT b.book_id, b.title, b.author, b.description, b.price, b.stock, b.image_url, b.category_id, b.book_type, b.created_at, c.category_name
+               FROM books b LEFT JOIN categories c ON b.category_id = c.category_id WHERE 1=1`;
+    const binds = [];
+    if (kw) {
+      sql += " AND (b.title LIKE ? OR b.author LIKE ?)";
+      binds.push(`%${kw}%`, `%${kw}%`);
+    }
+    if (catId) {
+      sql += " AND b.category_id = ?";
+      binds.push(Number(catId));
+    }
+    if (bookType === "Physical" || bookType === "Ebook") {
+      sql += " AND b.book_type = ?";
+      binds.push(bookType);
+    }
+    if (sort === "price_asc") sql += " ORDER BY b.price ASC, b.book_id DESC";
+    else if (sort === "price_desc") sql += " ORDER BY b.price DESC, b.book_id DESC";
+    else sql += " ORDER BY b.book_id DESC";
+
+    const res = await db.prepare(sql).bind(...binds).all();
+    return json(res.results || []);
+  }
+  if ((m = subPath.match(/^\/books\/(\d+)$/)) && method === "GET") {
+    const row = await db.prepare(
+      `SELECT b.book_id, b.title, b.author, b.description, b.price, b.stock, b.image_url, b.category_id, b.book_type, b.created_at, c.category_name
+       FROM books b LEFT JOIN categories c ON b.category_id = c.category_id WHERE b.book_id = ?`
+    ).bind(Number(m[1])).first();
+    if (!row) return json({ error: "Không tìm thấy sách" }, 404);
+    return json(row);
+  }
+  if (subPath === "/books" && method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const title = String(body.title || "").trim();
+    const author = String(body.author || "").trim();
+    const price = Number(body.price);
+    const bookType = body.book_type === "Ebook" ? "Ebook" : "Physical";
+    const stock = bookType === "Ebook" ? 0 : Math.max(0, Math.floor(Number(body.stock) || 0));
+    const catId = Number(body.category_id);
+    if (!title || !author || !Number.isFinite(price) || price < 0 || !catId) {
+      return json({ error: "Dữ liệu sách chưa hợp lệ." }, 400);
+    }
+    const out = await db.prepare(
+      "INSERT INTO books (title, author, description, price, stock, image_url, category_id, book_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    ).bind(title, author, String(body.description || "").trim(), price, stock, String(body.image_url || "").trim(), catId, bookType).run();
+    return json({ message: "Thêm sách thành công", book_id: out.meta?.last_row_id }, 201);
+  }
+  if ((m = subPath.match(/^\/books\/(\d+)$/)) && method === "PUT") {
+    const body = await request.json().catch(() => ({}));
+    const title = String(body.title || "").trim();
+    const author = String(body.author || "").trim();
+    const price = Number(body.price);
+    const bookType = body.book_type === "Ebook" ? "Ebook" : "Physical";
+    const stock = bookType === "Ebook" ? 0 : Math.max(0, Math.floor(Number(body.stock) || 0));
+    const catId = Number(body.category_id);
+    if (!title || !author || !Number.isFinite(price) || price < 0 || !catId) {
+      return json({ error: "Dữ liệu sách chưa hợp lệ." }, 400);
+    }
+    await db.prepare(
+      "UPDATE books SET title=?, author=?, description=?, price=?, stock=?, image_url=?, category_id=?, book_type=? WHERE book_id=?"
+    ).bind(title, author, String(body.description || "").trim(), price, stock, String(body.image_url || "").trim(), catId, bookType, Number(m[1])).run();
+    return json({ message: "Cập nhật sách thành công" });
+  }
+  if ((m = subPath.match(/^\/books\/(\d+)$/)) && method === "DELETE") {
+    const used = await db.prepare("SELECT COUNT(*) AS cnt FROM order_items WHERE book_id = ?").bind(Number(m[1])).first();
+    if (Number(used?.cnt || 0) > 0) return json({ error: "Không thể xóa sách đang nằm trong đơn hàng." }, 409);
+    await db.prepare("DELETE FROM books WHERE book_id = ?").bind(Number(m[1])).run();
+    return json({ message: "Xóa sách thành công" });
+  }
+
+  // ACCOUNTS
+  if (subPath === "/accounts" && method === "GET") {
+    const res = await db.prepare("SELECT user_id, full_name, email, phone, address, role, created_at FROM users ORDER BY user_id DESC").all();
+    return json(res.results || []);
+  }
+  if (subPath === "/accounts/register" && method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const fullName = String(body.full_name || "").trim();
+    const email = String(body.email || "").trim().toLowerCase();
+    const password = String(body.password || "");
+    if (!fullName) return json({ error: "Họ tên không được để trống." }, 400);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json({ error: "Email không hợp lệ." }, 400);
+    if (password.length < 6) return json({ error: "Mật khẩu phải ít nhất 6 ký tự." }, 400);
+    const exists = await db.prepare("SELECT user_id FROM users WHERE LOWER(email) = ?").bind(email).first();
+    if (exists) return json({ error: "Email này đã được đăng ký trước đó." }, 409);
+    const hash = await sha256Hex(password);
+    const out = await db.prepare(
+      "INSERT INTO users (full_name, email, password, phone, address, role) VALUES (?, ?, ?, ?, ?, 'Member')"
+    ).bind(fullName, email, hash, String(body.phone || "").trim(), String(body.address || "").trim()).run();
+    return json({ message: "Đăng ký thành công", user_id: out.meta?.last_row_id }, 201);
+  }
+  if (subPath === "/accounts/login" && method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const email = String(body.email || "").trim().toLowerCase();
+    const password = String(body.password || "");
+    const row = await db.prepare(
+      "SELECT user_id, full_name, email, password, role, phone, address FROM users WHERE LOWER(email) = ?"
+    ).bind(email).first();
+    if (!row || !(await verifyD1Password(password, row.password))) {
+      return json({ error: "Sai email hoặc mật khẩu" }, 401);
+    }
+    const { password: _p, ...safeUser } = row;
+    return json({ message: "Đăng nhập thành công", user: safeUser });
+  }
+
+  // CARTS (composite PK user_id + book_id mapped to cart_item_id = "userId_bookId")
+  if ((m = subPath.match(/^\/carts\/(\d+)$/)) && method === "GET") {
+    const uid = Number(m[1]);
+    const res = await db.prepare(
+      `SELECT (c.user_id || '_' || c.book_id) AS cart_item_id, c.quantity,
+              b.book_id, b.title, b.author, b.price, b.image_url, b.book_type, b.stock
+       FROM carts c JOIN books b ON c.book_id = b.book_id WHERE c.user_id = ?`
+    ).bind(uid).all();
+    return json(res.results || []);
+  }
+  if (subPath === "/carts/add" && method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const uid = Number(body.user_id);
+    const bid = Number(body.book_id);
+    const qty = Math.max(1, Number(body.quantity) || 1);
+    await db.prepare(
+      "INSERT INTO carts (user_id, book_id, quantity) VALUES (?, ?, ?) ON CONFLICT(user_id, book_id) DO UPDATE SET quantity = quantity + excluded.quantity"
+    ).bind(uid, bid, qty).run();
+    return json({ message: "Đã thêm vào giỏ hàng" }, 201);
+  }
+  if (subPath === "/carts/update" && method === "PUT") {
+    const body = await request.json().catch(() => ({}));
+    const parts = String(body.cart_item_id || "").split("_").map(Number);
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return json({ error: "Mã giỏ hàng không hợp lệ" }, 400);
+    const qty = Number(body.quantity);
+    if (qty <= 0) {
+      await db.prepare("DELETE FROM carts WHERE user_id = ? AND book_id = ?").bind(parts[0], parts[1]).run();
+    } else {
+      await db.prepare("UPDATE carts SET quantity = ? WHERE user_id = ? AND book_id = ?").bind(qty, parts[0], parts[1]).run();
+    }
+    return json({ message: "Cập nhật giỏ hàng thành công" });
+  }
+  if ((m = subPath.match(/^\/carts\/remove\/(\d+)_(\d+)$/)) && method === "DELETE") {
+    await db.prepare("DELETE FROM carts WHERE user_id = ? AND book_id = ?").bind(Number(m[1]), Number(m[2])).run();
+    return json({ message: "Đã xóa khỏi giỏ hàng" });
+  }
+
+  // ORDERS
+  if (subPath === "/orders/stats/summary" && method === "GET") {
+    const [revRow, ordRow, bookRow, userRow, byStatus, byCat] = await db.batch([
+      db.prepare("SELECT COALESCE(SUM(total_amount), 0) AS total_revenue FROM orders WHERE status != 'Đã hủy'"),
+      db.prepare("SELECT COUNT(*) AS total_orders FROM orders"),
+      db.prepare("SELECT COUNT(*) AS total_books FROM books"),
+      db.prepare("SELECT COUNT(*) AS total_users FROM users"),
+      db.prepare("SELECT status, COUNT(*) AS cnt FROM orders GROUP BY status"),
+      db.prepare(`SELECT c.category_name, COUNT(b.book_id) AS cnt FROM categories c LEFT JOIN books b ON c.category_id = b.category_id GROUP BY c.category_id, c.category_name ORDER BY c.category_id ASC`)
+    ]);
+    return json({
+      totalRevenue: Number(revRow.results?.[0]?.total_revenue || 0),
+      totalOrders: Number(ordRow.results?.[0]?.total_orders || 0),
+      totalBooks: Number(bookRow.results?.[0]?.total_books || 0),
+      totalUsers: Number(userRow.results?.[0]?.total_users || 0),
+      ordersByStatus: byStatus.results || [],
+      booksByCategory: byCat.results || []
+    });
+  }
+  if (subPath === "/orders" && method === "GET") {
+    const res = await db.prepare(
+      `SELECT o.*, u.full_name, u.email FROM orders o LEFT JOIN users u ON o.user_id = u.user_id ORDER BY o.order_id DESC`
+    ).all();
+    return json(res.results || []);
+  }
+  if ((m = subPath.match(/^\/orders\/user\/(\d+)$/)) && method === "GET") {
+    const res = await db.prepare(
+      `SELECT o.*, u.full_name, u.email FROM orders o LEFT JOIN users u ON o.user_id = u.user_id WHERE o.user_id = ? ORDER BY o.order_id DESC`
+    ).bind(Number(m[1])).all();
+    return json(res.results || []);
+  }
+  if (subPath === "/orders/checkout" && method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const uid = Number(body.user_id);
+    const addr = String(body.shipping_address || "").trim();
+    const paymentMethod = String(body.payment_method || "COD");
+    if (!uid || !addr) return json({ error: "Thiếu thông tin người dùng hoặc địa chỉ." }, 400);
+
+    const cartRes = await db.prepare(
+      `SELECT c.quantity, b.book_id, b.title, b.price, b.stock, b.book_type AS bookType
+       FROM carts c JOIN books b ON c.book_id = b.book_id WHERE c.user_id = ?`
+    ).bind(uid).all();
+    const items = cartRes.results || [];
+    if (!items.length) return json({ error: "Giỏ hàng đang trống." }, 400);
+    for (const it of items) {
+      if (String(it.bookType || "").toLowerCase() === "physical" && Number(it.stock) < Number(it.quantity)) {
+        return json({ error: `Sách "${it.title}" chỉ còn ${it.stock} cuốn trong kho.` }, 409);
+      }
+    }
+
+    const totals = calcTotals(items, body.voucher_code || "");
+    const isEbookOnly = items.every((i) => String(i.bookType || "").toLowerCase() === "ebook");
+    const status = isEbookOnly && paymentMethod === "VietQR" ? "Hoàn thành" : "Chờ xác nhận";
+
+    const ordOut = await db.prepare(
+      "INSERT INTO orders (user_id, subtotal, discount_amount, shipping_fee, total_amount, voucher_code, payment_method, status, shipping_address) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ).bind(uid, totals.subtotal, totals.discountAmount, totals.shippingFee, totals.totalAmount, totals.appliedVoucher, paymentMethod, status, addr).run();
+    const orderId = ordOut.meta?.last_row_id;
+
+    const stmts = [];
+    for (const it of items) {
+      stmts.push(db.prepare("INSERT INTO order_items (order_id, book_id, quantity, unit_price) VALUES (?, ?, ?, ?)").bind(orderId, it.book_id, it.quantity, it.price));
+      if (String(it.bookType || "").toLowerCase() === "physical") {
+        stmts.push(db.prepare("UPDATE books SET stock = MAX(0, stock - ?), sold_count = sold_count + ? WHERE book_id = ?").bind(it.quantity, it.quantity, it.book_id));
+      } else {
+        stmts.push(db.prepare("UPDATE books SET sold_count = sold_count + ? WHERE book_id = ?").bind(it.quantity, it.book_id));
+        if (paymentMethod === "VietQR") {
+          stmts.push(db.prepare("INSERT OR IGNORE INTO user_ebooks (user_id, book_id, order_id) VALUES (?, ?, ?)").bind(uid, it.book_id, orderId));
+        }
+      }
+    }
+    stmts.push(db.prepare("DELETE FROM carts WHERE user_id = ?").bind(uid));
+    await db.batch(stmts);
+    return json({ message: "Đặt hàng thành công!", order_id: orderId, status, total_amount: totals.totalAmount }, 201);
+  }
+  if ((m = subPath.match(/^\/orders\/(\d+)$/)) && method === "GET") {
+    const orderId = Number(m[1]);
+    const ord = await db.prepare(
+      "SELECT o.*, u.full_name, u.email, u.phone FROM orders o LEFT JOIN users u ON o.user_id = u.user_id WHERE o.order_id = ?"
+    ).bind(orderId).first();
+    if (!ord) return json({ error: "Không tìm thấy đơn hàng" }, 404);
+    const itemsRes = await db.prepare(
+      `SELECT oi.order_item_id, oi.book_id, oi.quantity, oi.unit_price, b.title, b.author, b.image_url, b.book_type
+       FROM order_items oi LEFT JOIN books b ON oi.book_id = b.book_id WHERE oi.order_id = ?`
+    ).bind(orderId).all();
+    return json({ ...ord, items: itemsRes.results || [] });
+  }
+  if ((m = subPath.match(/^\/orders\/(\d+)\/status$/)) && method === "PUT") {
+    const body = await request.json().catch(() => ({}));
+    const allowed = ["Chờ xác nhận", "Đang giao", "Hoàn thành", "Đã hủy"];
+    const status = String(body.status || "");
+    if (!allowed.includes(status)) return json({ error: "Trạng thái không hợp lệ." }, 400);
+    await db.prepare("UPDATE orders SET status = ? WHERE order_id = ?").bind(status, Number(m[1])).run();
+    return json({ message: "Cập nhật trạng thái thành công" });
+  }
+
+  return json({ error: `Không tìm thấy REST endpoint: ${method} /rest${subPath}` }, 404);
+}
