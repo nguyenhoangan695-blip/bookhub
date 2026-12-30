@@ -203,6 +203,10 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
+    if (path === "/react" || path === "/react/") {
+      return Response.redirect(new URL("/", url.origin).toString(), 302);
+    }
+
     if (!path.startsWith("/api/") && !path.startsWith("/rest/")) {
       return env.ASSETS.fetch(request);
     }
