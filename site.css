@@ -3210,3 +3210,165 @@ textarea.form-control {
     padding: 14px;
     margin-bottom: 12px;
 }
+
+
+/* ============================================================================
+   BOOKHUB V2.1 — TARGETED UI / RESPONSIVE / READER / VIETQR POLISH
+   ============================================================================ */
+html, body {
+    overflow-x: hidden;
+    max-width: 100%;
+}
+
+/* Header Search button: stay on 1 line at every viewport */
+.search-box button {
+    white-space: nowrap !important;
+    flex-shrink: 0 !important;
+    min-width: fit-content;
+}
+
+/* Navigation bar: smooth horizontal scroll on small viewports, no page overflow */
+.nav-inner {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+}
+.nav-inner::-webkit-scrollbar {
+    display: none;
+}
+.nav-inner > a {
+    white-space: nowrap !important;
+    flex-shrink: 0 !important;
+}
+
+/* Toast notifications: move to top-right so they NEVER cover Cart Drawer footer buttons */
+.toast-stack {
+    top: 76px !important;
+    right: 22px !important;
+    bottom: auto !important;
+}
+
+/* Single-line inputs & selects: crisp 42px height, vertically centered text */
+input.form-control,
+select.form-select,
+.catalog-filter-v2 select,
+.catalog-filter-v2 input {
+    height: 42px !important;
+    min-height: 42px !important;
+    padding: 8px 12px !important;
+    line-height: 1.4 !important;
+}
+textarea.form-control {
+    height: auto !important;
+    min-height: 92px !important;
+    padding: 10px 12px !important;
+}
+
+/* Home Featured Cards & Catalog Cards: even bottom alignment + matching button heights */
+.product-card,
+.book-card {
+    display: flex !important;
+    flex-direction: column !important;
+    height: 100% !important;
+}
+.product-info,
+.book-card-content {
+    display: flex !important;
+    flex-direction: column !important;
+    flex: 1 1 auto !important;
+}
+.product-info h3,
+.book-card-content h3 {
+    min-height: 2.6em;
+}
+.product-price,
+.book-card-bottom {
+    margin-top: auto !important;
+    align-items: center !important;
+}
+.home-card-actions {
+    display: flex;
+    gap: 8px;
+    align-items: stretch;
+    margin-top: 10px;
+}
+.home-card-actions .add-cart {
+    flex: 1 1 auto;
+    height: 36px !important;
+    display: inline-flex !important;
+    align-items: center;
+    justify-content: center;
+    margin: 0 !important;
+}
+.home-card-actions .quick-add-btn {
+    height: 36px !important;
+    padding: 0 14px !important;
+    display: inline-flex !important;
+    align-items: center;
+    justify-content: center;
+}
+
+/* Book Detail action buttons: don't stretch Add-to-Cart to 100% width */
+.detail-actions .detail-add-button {
+    width: auto !important;
+    min-width: 170px;
+}
+
+/* Library unlocked badge: sits cleanly above category instead of overlapping cover/author */
+.book-card-content .library-card-badge {
+    position: static !important;
+    display: inline-flex !important;
+    align-self: flex-start;
+    margin-bottom: 6px;
+}
+
+/* E-book Reader modal: wrap chapter tabs cleanly & dark-theme the close button */
+.reader-chapters {
+    flex-wrap: wrap !important;
+    overflow-x: visible !important;
+}
+.reader-modal.theme-dark .drawer-close-btn {
+    background: #2b342e !important;
+    border-color: #46534b !important;
+    color: #f0f4f1 !important;
+}
+.reader-modal.theme-dark .drawer-close-btn:hover {
+    background: #3a463e !important;
+}
+
+/* Real VietQR image styling */
+.vietqr-box img {
+    width: 164px;
+    height: auto;
+    border-radius: 10px;
+    background: #fff;
+    padding: 6px;
+    border: 1px solid var(--line);
+    flex-shrink: 0;
+}
+
+/* Tablet hero floating card: prevent overlap with caption text around 791px */
+@media (max-width: 980px) {
+    .hero-floating-card {
+        position: static !important;
+        margin-top: 12px !important;
+        width: 100% !important;
+        right: auto !important;
+        bottom: auto !important;
+    }
+}
+
+@media (max-width: 600px) {
+    .toast-stack {
+        top: 66px !important;
+        left: 12px !important;
+        right: 12px !important;
+        bottom: auto !important;
+    }
+    .detail-actions .detail-add-button,
+    .detail-actions .detail-secondary-btn,
+    .detail-actions .detail-instant-btn,
+    .detail-actions .detail-back-button {
+        width: 100% !important;
+    }
+}
