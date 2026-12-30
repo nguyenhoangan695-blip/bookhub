@@ -208,7 +208,21 @@ export default {
     }
 
     if (!path.startsWith("/api/") && !path.startsWith("/rest/")) {
-      return env.ASSETS.fetch(request);
+      const assetRes = await env.ASSETS.fetch(request);
+      const headers = new Headers(assetRes.headers);
+      const ct = headers.get("content-type") || "";
+      if (ct.includes("text/html") || path === "/" || path.endsWith("/") || path.endsWith(".html")) {
+        headers.set("Cache-Control", "no-cache, no-store, must-revalidate");
+        headers.set("Pragma", "no-cache");
+        headers.set("Expires", "0");
+      } else if (path.startsWith("/assets/")) {
+        headers.set("Cache-Control", "public, max-age=31536000, immutable");
+      }
+      return new Response(assetRes.body, {
+        status: assetRes.status,
+        statusText: assetRes.statusText,
+        headers
+      });
     }
 
     if (path === "/api/status" && request.method === "GET") {
