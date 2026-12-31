@@ -35,6 +35,31 @@ const SEED_BOOKS = [
 ];
 
 let initialized = false;
+let cachedAuthSecret = null;
+const READ_CACHE_TTL_MS = 30000;
+const readCache = new Map();
+
+function getReadCache(key) {
+  const entry = readCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > READ_CACHE_TTL_MS) {
+    readCache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function setReadCache(key, value) {
+  if (readCache.size >= 64) {
+    const oldest = readCache.keys().next().value;
+    if (oldest !== undefined) readCache.delete(oldest);
+  }
+  readCache.set(key, { value, ts: Date.now() });
+}
+
+function invalidateReadCache() {
+  readCache.clear();
+}
 
 const CSP_MAIN =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://images.unsplash.com https://encrypted-tbn0.gstatic.com https://img.vietqr.io https://placehold.co; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
@@ -141,12 +166,17 @@ function validateStrongPassword(pw, requireSpecial = false) {
 }
 
 async function getAuthSecret(db) {
+  if (cachedAuthSecret) return cachedAuthSecret;
   const row = await db.prepare("SELECT meta_value FROM app_meta WHERE meta_key = 'auth_secret_v1'").first();
-  if (row && row.meta_value) return row.meta_value;
+  if (row && row.meta_value) {
+    cachedAuthSecret = row.meta_value;
+    return cachedAuthSecret;
+  }
   const fresh = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
   await db.prepare("INSERT OR IGNORE INTO app_meta (meta_key, meta_value) VALUES ('auth_secret_v1', ?)").bind(fresh).run();
   const saved = await db.prepare("SELECT meta_value FROM app_meta WHERE meta_key = 'auth_secret_v1'").first();
-  return (saved && saved.meta_value) || fresh;
+  cachedAuthSecret = (saved && saved.meta_value) || fresh;
+  return cachedAuthSecret;
 }
 
 async function signHmac(secret, data) {
@@ -184,7 +214,7 @@ function buildClearSessionCookie() {
   return `${SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`;
 }
 
-async function readSession(request, db) {
+async function readSessionClaims(request, db) {
   try {
     const cookies = parseCookies(request.headers.get("Cookie"));
     const token = cookies[SESSION_COOKIE_NAME];
@@ -198,9 +228,19 @@ async function readSession(request, db) {
     if (!timingSafeEqualStr(sigB64, expectedSig)) return null;
     const payload = JSON.parse(base64UrlDecodeToString(payloadB64));
     if (!payload || !payload.uid || Number(payload.exp) < Math.floor(Date.now() / 1000)) return null;
+    return { uid: Number(payload.uid), role: String(payload.role || "Member") };
+  } catch {
+    return null;
+  }
+}
+
+async function readSession(request, db) {
+  const claims = await readSessionClaims(request, db);
+  if (!claims) return null;
+  try {
     const userRow = await db.prepare(
       "SELECT user_id, full_name, email, phone, address, role, created_at FROM users WHERE user_id = ?"
-    ).bind(Number(payload.uid)).first();
+    ).bind(claims.uid).first();
     if (!userRow) return null;
     return userRow;
   } catch {
@@ -288,6 +328,21 @@ async function findOrderByIdempotency(db, userId, idempotencyKey) {
 
 async function ensureDb(db) {
   if (initialized) return;
+
+  // Fast-path: 1 truy vấn duy nhất khi cold start trên DB đã khởi tạo
+  try {
+    const metaRes = await db.prepare(
+      "SELECT meta_key, meta_value FROM app_meta WHERE meta_key IN ('schema_ready_v5', 'auth_secret_v1')"
+    ).all();
+    const metaMap = new Map((metaRes.results || []).map((r) => [r.meta_key, r.meta_value]));
+    if (metaMap.get("auth_secret_v1")) cachedAuthSecret = metaMap.get("auth_secret_v1");
+    if (metaMap.get("schema_ready_v5") === "1") {
+      initialized = true;
+      return;
+    }
+  } catch {
+    // DB mới chưa có bảng app_meta -> chạy khởi tạo đầy đủ bên dưới
+  }
 
   await db.batch([
     db.prepare(`CREATE TABLE IF NOT EXISTS categories (category_id INTEGER PRIMARY KEY AUTOINCREMENT, category_name TEXT NOT NULL, description TEXT)`),
@@ -389,6 +444,25 @@ async function ensureDb(db) {
     stmts.push(db.prepare("UPDATE books SET stock = 12 WHERE book_id = 14 AND stock <= 0"));
     stmts.push(db.prepare("INSERT OR REPLACE INTO app_meta (meta_key, meta_value) VALUES ('cleanup_pentest_v4', '1')"));
     await db.batch(stmts);
+  }
+
+  // Migration v5: bổ sung đầy đủ Secondary Indexes cho tăng tốc SELECT/JOIN/ORDER BY
+  const idxV5Row = await db.prepare("SELECT meta_value FROM app_meta WHERE meta_key = 'schema_ready_v5'").first();
+  if (!idxV5Row || idxV5Row.meta_value !== "1") {
+    await db.batch([
+      db.prepare("CREATE INDEX IF NOT EXISTS idx_books_category_id ON books(category_id, book_id DESC)"),
+      db.prepare("CREATE INDEX IF NOT EXISTS idx_books_type_id ON books(book_type, book_id DESC)"),
+      db.prepare("CREATE INDEX IF NOT EXISTS idx_books_price ON books(price, book_id DESC)"),
+      db.prepare("CREATE INDEX IF NOT EXISTS idx_books_sold_count ON books(sold_count DESC, book_id DESC)"),
+      db.prepare("CREATE INDEX IF NOT EXISTS idx_reviews_book_id ON reviews(book_id, review_id DESC)"),
+      db.prepare("CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders(user_id, order_id DESC)"),
+      db.prepare("CREATE INDEX IF NOT EXISTS idx_orders_user_status ON orders(user_id, status)"),
+      db.prepare("CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items(order_id)"),
+      db.prepare("CREATE INDEX IF NOT EXISTS idx_order_items_book_order ON order_items(book_id, order_id)"),
+      db.prepare("CREATE INDEX IF NOT EXISTS idx_user_ebooks_order_id ON user_ebooks(order_id)"),
+      db.prepare("CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users(lower(email))"),
+      db.prepare("INSERT OR REPLACE INTO app_meta (meta_key, meta_value) VALUES ('schema_ready_v5', '1')")
+    ]);
   }
 
   initialized = true;
@@ -744,6 +818,7 @@ export default {
         if (!comment) return json({ error: "Vui lòng nhập nội dung đánh giá." }, 400);
         await db.prepare("INSERT INTO reviews (book_id, user_id, user_name, rating, comment) VALUES (?, ?, ?, ?, ?)")
           .bind(Number(body.bookId), body.userId ? Number(body.userId) : null, String(body.userName || "Độc giả"), rating, comment).run();
+        invalidateReadCache();
         return json({ ok: true }, 201);
       }
 
@@ -815,6 +890,7 @@ export default {
           }
           batch.push(db.prepare("DELETE FROM carts WHERE user_id = ?").bind(userId));
           await db.batch(batch);
+          invalidateReadCache();
 
           return json({ ok: true, orderId, unlockedBookIds, instantUnlocked: isVietQR }, 201);
         } finally {
@@ -831,6 +907,7 @@ export default {
         const sample = JSON.stringify(normalized.length ? normalized : [{ title: "Chương 1: Giới thiệu", content: String(b.description || "Nội dung đọc thử đang được cập nhật.") }]);
         await db.prepare("INSERT INTO books (title, author, description, price, stock, image_url, category_id, book_type, featured, badge, publisher, pages, publish_year, sample_chapters_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
           .bind(b.title, b.author, b.description || "", Number(b.price), b.bookType === "Physical" ? Number(b.stock || 0) : 0, b.imageUrl || "", Number(b.categoryId), b.bookType || "Physical", b.featured ? 1 : 0, b.badge || "", b.publisher || "", b.pages ? Number(b.pages) : null, b.publishYear ? Number(b.publishYear) : null, sample).run();
+        invalidateReadCache();
         return json({ ok: true }, 201);
       }
 
@@ -847,6 +924,7 @@ export default {
           await db.prepare("UPDATE books SET title=?, author=?, description=?, price=?, stock=?, image_url=?, category_id=?, book_type=?, featured=?, badge=?, publisher=?, pages=?, publish_year=? WHERE book_id=?")
             .bind(b.title, b.author, b.description || "", Number(b.price), b.bookType === "Physical" ? Number(b.stock || 0) : 0, b.imageUrl || "", Number(b.categoryId), b.bookType || "Physical", b.featured ? 1 : 0, b.badge || "", b.publisher || "", b.pages ? Number(b.pages) : null, b.publishYear ? Number(b.publishYear) : null, Number(admBook[1])).run();
         }
+        invalidateReadCache();
         return json({ ok: true });
       }
       if (admBook && request.method === "DELETE") {
@@ -855,6 +933,7 @@ export default {
         const used = await db.prepare("SELECT order_item_id FROM order_items WHERE book_id = ? LIMIT 1").bind(Number(admBook[1])).first();
         if (used) return json({ error: "Không thể xóa sách đang nằm trong đơn hàng." }, 400);
         await db.prepare("DELETE FROM books WHERE book_id = ?").bind(Number(admBook[1])).run();
+        invalidateReadCache();
         return json({ ok: true });
       }
 
@@ -864,6 +943,7 @@ export default {
         if (!sessionUser || sessionUser.role !== "Admin") return json({ error: "Không có quyền Admin." }, 403);
         const c = await request.json();
         await db.prepare("INSERT INTO categories (category_name, description) VALUES (?, ?)").bind(c.categoryName, c.description || "").run();
+        invalidateReadCache();
         return json({ ok: true }, 201);
       }
 
@@ -873,6 +953,7 @@ export default {
         if (!sessionUser || sessionUser.role !== "Admin") return json({ error: "Không có quyền Admin." }, 403);
         const c = await request.json();
         await db.prepare("UPDATE categories SET category_name=?, description=? WHERE category_id=?").bind(c.categoryName, c.description || "", Number(admCat[1])).run();
+        invalidateReadCache();
         return json({ ok: true });
       }
       if (admCat && request.method === "DELETE") {
@@ -881,6 +962,7 @@ export default {
         const used = await db.prepare("SELECT book_id FROM books WHERE category_id = ? LIMIT 1").bind(Number(admCat[1])).first();
         if (used) return json({ error: "Không thể xóa danh mục đang có sách." }, 400);
         await db.prepare("DELETE FROM categories WHERE category_id = ?").bind(Number(admCat[1])).run();
+        invalidateReadCache();
         return json({ ok: true });
       }
 
@@ -914,6 +996,7 @@ export default {
           batch.push(db.prepare("DELETE FROM user_ebooks WHERE order_id = ?").bind(orderId));
         }
         await db.batch(batch);
+        invalidateReadCache();
         return json({ ok: true, restoredCount });
       }
 
@@ -946,66 +1029,96 @@ async function verifyD1Password(raw, stored) {
 }
 
 async function handleRestApi(request, db, url, subPath) {
+  const tStart = Date.now();
   const method = request.method;
   let m;
-  const sessionUser = await readSession(request, db);
-  const isAdminSession = Boolean(sessionUser && sessionUser.role === "Admin");
-  const requireAuth = () => (sessionUser ? null : json({ error: "Vui lòng đăng nhập để tiếp tục." }, 401));
-  const requireAdmin = () => {
-    if (!sessionUser) return json({ error: "Vui lòng đăng nhập bằng tài khoản Quản trị." }, 401);
+  let sessionLoaded = false;
+  let sessionUser = null;
+  let isAdminSession = false;
+
+  const getSessionUser = async () => {
+    if (!sessionLoaded) {
+      sessionUser = await readSession(request, db);
+      isAdminSession = Boolean(sessionUser && sessionUser.role === "Admin");
+      sessionLoaded = true;
+    }
+    return sessionUser;
+  };
+  const requireAuth = async () => {
+    const u = await getSessionUser();
+    return u ? null : json({ error: "Vui lòng đăng nhập để tiếp tục." }, 401);
+  };
+  const requireAdmin = async () => {
+    const u = await getSessionUser();
+    if (!u) return json({ error: "Vui lòng đăng nhập bằng tài khoản Quản trị." }, 401);
     if (!isAdminSession) return json({ error: "Bạn không có quyền truy cập chức năng Quản trị." }, 403);
     return null;
   };
-  const requireSelfOrAdmin = (targetUid) => {
-    if (!sessionUser) return json({ error: "Vui lòng đăng nhập để tiếp tục." }, 401);
-    if (!isAdminSession && Number(sessionUser.user_id) !== Number(targetUid)) {
+  const requireSelfOrAdmin = async (targetUid) => {
+    const u = await getSessionUser();
+    if (!u) return json({ error: "Vui lòng đăng nhập để tiếp tục." }, 401);
+    if (!isAdminSession && Number(u.user_id) !== Number(targetUid)) {
       return json({ error: "Không có quyền truy cập dữ liệu người dùng khác." }, 403);
     }
     return null;
   };
+  const timingHeader = (cacheStatus) => ({
+    "Server-Timing": `db;dur=${Date.now() - tStart}, cache;desc="${cacheStatus}"`
+  });
 
   // Health
   if (subPath === "/health" && method === "GET") {
     await db.prepare("SELECT 1 AS ok").first();
-    return json({ status: "ok", db: true, mode: "d1" });
+    return json({ status: "ok", db: true, mode: "d1" }, 200, timingHeader("BYPASS"));
   }
 
   // CATEGORIES
   if (subPath === "/categories" && method === "GET") {
+    const cached = getReadCache("cats");
+    if (cached) return json(cached, 200, timingHeader("HIT"));
     const res = await db.prepare("SELECT category_id, category_name, description FROM categories ORDER BY category_id ASC").all();
-    return json(res.results || []);
+    const list = res.results || [];
+    setReadCache("cats", list);
+    return json(list, 200, timingHeader("MISS"));
   }
   if (subPath === "/categories" && method === "POST") {
-    const deny = requireAdmin();
+    const deny = await requireAdmin();
     if (deny) return deny;
     const body = await request.json().catch(() => ({}));
     const name = String(body.category_name || "").trim();
     if (!name) return json({ error: "Tên danh mục không được để trống." }, 400);
     const out = await db.prepare("INSERT INTO categories (category_name, description) VALUES (?, ?)")
       .bind(name, String(body.description || "").trim()).run();
+    invalidateReadCache();
     return json({ message: "Thêm danh mục thành công", category_id: out.meta?.last_row_id }, 201);
   }
   if ((m = subPath.match(/^\/categories\/(\d+)$/)) && method === "PUT") {
-    const deny = requireAdmin();
+    const deny = await requireAdmin();
     if (deny) return deny;
     const body = await request.json().catch(() => ({}));
     const name = String(body.category_name || "").trim();
     if (!name) return json({ error: "Tên danh mục không được để trống." }, 400);
     await db.prepare("UPDATE categories SET category_name = ?, description = ? WHERE category_id = ?")
       .bind(name, String(body.description || "").trim(), Number(m[1])).run();
+    invalidateReadCache();
     return json({ message: "Cập nhật danh mục thành công" });
   }
   if ((m = subPath.match(/^\/categories\/(\d+)$/)) && method === "DELETE") {
-    const deny = requireAdmin();
+    const deny = await requireAdmin();
     if (deny) return deny;
     const used = await db.prepare("SELECT COUNT(*) AS cnt FROM books WHERE category_id = ?").bind(Number(m[1])).first();
     if (Number(used?.cnt || 0) > 0) return json({ error: "Không thể xóa danh mục đang có sách." }, 409);
     await db.prepare("DELETE FROM categories WHERE category_id = ?").bind(Number(m[1])).run();
+    invalidateReadCache();
     return json({ message: "Xóa danh mục thành công" });
   }
 
   // BOOKS
   if (subPath === "/books" && method === "GET") {
+    const cacheKey = `books:${url.search}`;
+    const cached = getReadCache(cacheKey);
+    if (cached) return json(cached, 200, timingHeader("HIT"));
+
     const kw = (url.searchParams.get("keyword") || "").trim();
     const catId = url.searchParams.get("categoryId");
     const bookType = url.searchParams.get("bookType");
@@ -1042,43 +1155,90 @@ async function handleRestApi(request, db, url, subPath) {
     else sql += " ORDER BY b.book_id DESC";
 
     const res = await db.prepare(sql).bind(...binds).all();
-    return json(res.results || []);
+    const list = res.results || [];
+    setReadCache(cacheKey, list);
+    return json(list, 200, timingHeader("MISS"));
   }
   if ((m = subPath.match(/^\/books\/(\d+)$/)) && method === "GET") {
     const bookId = Number(m[1]);
-    const row = await db.prepare(
-      `SELECT b.book_id, b.title, b.author, b.description, b.price, b.stock, b.image_url, b.category_id, b.book_type,
-              b.featured, b.badge, b.publisher, b.pages, b.publish_year, b.sold_count, b.sample_chapters_json, b.created_at,
-              c.category_name
-       FROM books b LEFT JOIN categories c ON b.category_id = c.category_id WHERE b.book_id = ?`
-    ).bind(bookId).first();
-    if (!row) return json({ error: "Không tìm thấy sách" }, 404);
-
+    const claims = await readSessionClaims(request, db);
+    const cacheKey = `book:${bookId}`;
+    let cached = getReadCache(cacheKey);
+    let cacheStatus = cached ? "HIT" : "MISS";
     let owned = false;
-    if (sessionUser) {
-      if (isAdminSession) {
-        owned = true;
-      } else {
-        const uidNum = Number(sessionUser.user_id);
-        const [ue, ordOwn] = await db.batch([
-          db.prepare("SELECT 1 AS ok FROM user_ebooks WHERE user_id = ? AND book_id = ? LIMIT 1").bind(uidNum, bookId),
-          db.prepare(`SELECT 1 AS ok FROM order_items oi JOIN orders o ON oi.order_id = o.order_id
-                      WHERE o.user_id = ? AND oi.book_id = ? AND o.status != 'Đã hủy'
-                        AND (o.status = 'Hoàn thành' OR lower(o.payment_method) = 'vietqr') LIMIT 1`).bind(uidNum, bookId)
-        ]);
-        owned = Boolean((ue.results && ue.results.length) || (ordOwn.results && ordOwn.results.length));
+
+    const ownershipSql = `SELECT 1 AS ok FROM user_ebooks WHERE user_id = ? AND book_id = ?
+      UNION ALL
+      SELECT 1 AS ok FROM order_items oi JOIN orders o ON oi.order_id = o.order_id
+      WHERE o.user_id = ? AND oi.book_id = ? AND o.status != 'Đã hủy'
+        AND (o.status = 'Hoàn thành' OR lower(o.payment_method) = 'vietqr')
+      LIMIT 1`;
+
+    if (cached) {
+      const isEbook = String(cached.safeBook.book_type || "").toLowerCase() === "ebook";
+      if (isEbook && claims) {
+        if (claims.role === "Admin") {
+          const roleRow = await db.prepare("SELECT role FROM users WHERE user_id = ?").bind(claims.uid).first();
+          owned = Boolean(roleRow && roleRow.role === "Admin");
+        } else {
+          const ownRow = await db.prepare(ownershipSql).bind(claims.uid, bookId, claims.uid, bookId).first();
+          owned = Boolean(ownRow);
+        }
+      }
+    } else {
+      const stmts = [
+        db.prepare(
+          `SELECT b.book_id, b.title, b.author, b.description, b.price, b.stock, b.image_url, b.category_id, b.book_type,
+                  b.featured, b.badge, b.publisher, b.pages, b.publish_year, b.sold_count, b.sample_chapters_json, b.created_at,
+                  c.category_name
+           FROM books b LEFT JOIN categories c ON b.category_id = c.category_id WHERE b.book_id = ?`
+        ).bind(bookId),
+        db.prepare(
+          "SELECT review_id, book_id, user_id, user_name, rating, comment, created_at FROM reviews WHERE book_id = ? ORDER BY review_id DESC"
+        ).bind(bookId)
+      ];
+      if (claims) {
+        if (claims.role === "Admin") {
+          stmts.push(db.prepare("SELECT role FROM users WHERE user_id = ?").bind(claims.uid));
+        } else {
+          stmts.push(db.prepare(ownershipSql).bind(claims.uid, bookId, claims.uid, bookId));
+        }
+      }
+
+      const batchRes = await db.batch(stmts);
+      const row = (batchRes[0].results || [])[0];
+      if (!row) return json({ error: "Không tìm thấy sách" }, 404, timingHeader(cacheStatus));
+
+      const reviews = batchRes[1].results || [];
+      const reviewCount = reviews.length;
+      const avgRating = reviewCount
+        ? Math.round((reviews.reduce((s, r) => s + Number(r.rating || 0), 0) / reviewCount) * 10) / 10
+        : 0;
+
+      let rawChapters = [];
+      try {
+        const parsed = JSON.parse(row.sample_chapters_json || "[]");
+        if (Array.isArray(parsed)) rawChapters = parsed;
+      } catch {
+        rawChapters = [];
+      }
+
+      const { sample_chapters_json: _sc, ...safeBook } = row;
+      cached = { safeBook, rawChapters, reviews, avgRating, reviewCount };
+      setReadCache(cacheKey, cached);
+
+      if (claims && batchRes[2]) {
+        const ownResults = batchRes[2].results || [];
+        if (claims.role === "Admin") {
+          owned = Boolean(ownResults[0] && ownResults[0].role === "Admin");
+        } else {
+          owned = ownResults.length > 0;
+        }
       }
     }
 
-    let rawChapters = [];
-    try {
-      const parsed = JSON.parse(row.sample_chapters_json || "[]");
-      if (Array.isArray(parsed)) rawChapters = parsed;
-    } catch {
-      rawChapters = [];
-    }
-    const isEbook = String(row.book_type || "").toLowerCase() === "ebook";
-    const chapters = rawChapters.map((ch, idx) => {
+    const isEbook = String(cached.safeBook.book_type || "").toLowerCase() === "ebook";
+    const chapters = cached.rawChapters.map((ch, idx) => {
       const locked = isEbook && !owned && idx > 0;
       return {
         title: String(ch?.title || `Chương ${idx + 1}`),
@@ -1087,30 +1247,24 @@ async function handleRestApi(request, db, url, subPath) {
       };
     });
 
-    const revRes = await db.prepare(
-      "SELECT review_id, book_id, user_id, user_name, rating, comment, created_at FROM reviews WHERE book_id = ? ORDER BY review_id DESC"
-    ).bind(bookId).all();
-    const reviews = revRes.results || [];
-    const reviewCount = reviews.length;
-    const avgRating = reviewCount
-      ? Math.round((reviews.reduce((s, r) => s + Number(r.rating || 0), 0) / reviewCount) * 10) / 10
-      : 0;
-
-    const { sample_chapters_json: _sc, ...safeBook } = row;
-    return json({
-      ...safeBook,
-      owned,
-      chapters,
-      reviews,
-      avg_rating: avgRating,
-      review_count: reviewCount
-    });
+    return json(
+      {
+        ...cached.safeBook,
+        owned,
+        chapters,
+        reviews: cached.reviews,
+        avg_rating: cached.avgRating,
+        review_count: cached.reviewCount
+      },
+      200,
+      timingHeader(cacheStatus)
+    );
   }
 
   // E-BOOKS LIBRARY
   if ((m = subPath.match(/^\/ebooks\/(\d+)$/)) && method === "GET") {
     const uid = Number(m[1]);
-    const deny = requireSelfOrAdmin(uid);
+    const deny = await requireSelfOrAdmin(uid);
     if (deny) return deny;
     const userRow = await db.prepare("SELECT role FROM users WHERE user_id = ?").bind(uid).first();
     if (!userRow) return json([]);
@@ -1143,7 +1297,7 @@ async function handleRestApi(request, db, url, subPath) {
 
   // REVIEWS
   if (subPath === "/reviews" && method === "POST") {
-    const deny = requireAuth();
+    const deny = await requireAuth();
     if (deny) return deny;
     const body = await request.json().catch(() => ({}));
     const bookId = Number(body.book_id);
@@ -1159,6 +1313,7 @@ async function handleRestApi(request, db, url, subPath) {
     const out = await db.prepare(
       "INSERT INTO reviews (book_id, user_id, user_name, rating, comment) VALUES (?, ?, ?, ?, ?)"
     ).bind(bookId, userId, userName, rating, comment).run();
+    invalidateReadCache();
     return json({
       message: "Đã gửi đánh giá thành công!",
       review_id: out.meta?.last_row_id,
@@ -1171,7 +1326,7 @@ async function handleRestApi(request, db, url, subPath) {
     }, 201);
   }
   if (subPath === "/books" && method === "POST") {
-    const deny = requireAdmin();
+    const deny = await requireAdmin();
     if (deny) return deny;
     const body = await request.json().catch(() => ({}));
     const title = String(body.title || "").trim();
@@ -1186,10 +1341,11 @@ async function handleRestApi(request, db, url, subPath) {
     const out = await db.prepare(
       "INSERT INTO books (title, author, description, price, stock, image_url, category_id, book_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
     ).bind(title, author, String(body.description || "").trim(), price, stock, String(body.image_url || "").trim(), catId, bookType).run();
+    invalidateReadCache();
     return json({ message: "Thêm sách thành công", book_id: out.meta?.last_row_id }, 201);
   }
   if ((m = subPath.match(/^\/books\/(\d+)$/)) && method === "PUT") {
-    const deny = requireAdmin();
+    const deny = await requireAdmin();
     if (deny) return deny;
     const body = await request.json().catch(() => ({}));
     const title = String(body.title || "").trim();
@@ -1204,27 +1360,30 @@ async function handleRestApi(request, db, url, subPath) {
     await db.prepare(
       "UPDATE books SET title=?, author=?, description=?, price=?, stock=?, image_url=?, category_id=?, book_type=? WHERE book_id=?"
     ).bind(title, author, String(body.description || "").trim(), price, stock, String(body.image_url || "").trim(), catId, bookType, Number(m[1])).run();
+    invalidateReadCache();
     return json({ message: "Cập nhật sách thành công" });
   }
   if ((m = subPath.match(/^\/books\/(\d+)$/)) && method === "DELETE") {
-    const deny = requireAdmin();
+    const deny = await requireAdmin();
     if (deny) return deny;
     const used = await db.prepare("SELECT COUNT(*) AS cnt FROM order_items WHERE book_id = ?").bind(Number(m[1])).first();
     if (Number(used?.cnt || 0) > 0) return json({ error: "Không thể xóa sách đang nằm trong đơn hàng." }, 409);
     await db.prepare("DELETE FROM books WHERE book_id = ?").bind(Number(m[1])).run();
+    invalidateReadCache();
     return json({ message: "Xóa sách thành công" });
   }
 
   // ACCOUNTS
   if (subPath === "/accounts/me" && method === "GET") {
-    if (!sessionUser) return json({ error: "Chưa đăng nhập." }, 401);
-    return json({ user: sessionUser });
+    const u = await getSessionUser();
+    if (!u) return json({ error: "Chưa đăng nhập." }, 401);
+    return json({ user: u });
   }
   if (subPath === "/accounts/logout" && method === "POST") {
     return json({ message: "Đã đăng xuất." }, 200, { "Set-Cookie": buildClearSessionCookie() });
   }
   if (subPath === "/accounts/change-password" && method === "POST") {
-    const deny = requireAuth();
+    const deny = await requireAuth();
     if (deny) return deny;
     const body = await request.json().catch(() => ({}));
     const currentPassword = String(body.current_password || "");
@@ -1244,7 +1403,7 @@ async function handleRestApi(request, db, url, subPath) {
     return json({ message: "Đổi mật khẩu thành công!" }, 200, { "Set-Cookie": buildSessionCookie(token) });
   }
   if (subPath === "/accounts" && method === "GET") {
-    const deny = requireAdmin();
+    const deny = await requireAdmin();
     if (deny) return deny;
     const res = await db.prepare("SELECT user_id, full_name, email, phone, address, role, created_at FROM users ORDER BY user_id DESC").all();
     return json(res.results || []);
@@ -1272,7 +1431,7 @@ async function handleRestApi(request, db, url, subPath) {
     return json({ message: "Đăng ký thành công", user_id: out.meta?.last_row_id }, 201);
   }
   if ((m = subPath.match(/^\/accounts\/(\d+)$/)) && method === "DELETE") {
-    const deny = requireAdmin();
+    const deny = await requireAdmin();
     if (deny) return deny;
     const targetId = Number(m[1]);
     if (targetId === Number(sessionUser.user_id)) {
@@ -1291,6 +1450,7 @@ async function handleRestApi(request, db, url, subPath) {
       db.prepare("DELETE FROM checkout_locks WHERE user_id = ?").bind(targetId),
       db.prepare("DELETE FROM users WHERE user_id = ?").bind(targetId)
     ]);
+    invalidateReadCache();
     return json({ message: "Đã xóa tài khoản và dữ liệu liên quan." });
   }
   if (subPath === "/accounts/login" && method === "POST") {
@@ -1323,7 +1483,7 @@ async function handleRestApi(request, db, url, subPath) {
   // CARTS (composite PK user_id + book_id mapped to cart_item_id = "userId_bookId")
   if ((m = subPath.match(/^\/carts\/(\d+)$/)) && method === "GET") {
     const uid = Number(m[1]);
-    const deny = requireSelfOrAdmin(uid);
+    const deny = await requireSelfOrAdmin(uid);
     if (deny) return deny;
     const res = await db.prepare(
       `SELECT (c.user_id || '_' || c.book_id) AS cart_item_id, c.quantity,
@@ -1333,7 +1493,7 @@ async function handleRestApi(request, db, url, subPath) {
     return json(res.results || []);
   }
   if (subPath === "/carts/add" && method === "POST") {
-    const deny = requireAuth();
+    const deny = await requireAuth();
     if (deny) return deny;
     const body = await request.json().catch(() => ({}));
     const uid = Number(sessionUser.user_id);
@@ -1360,7 +1520,7 @@ async function handleRestApi(request, db, url, subPath) {
     const body = await request.json().catch(() => ({}));
     const parts = String(body.cart_item_id || "").split("_").map(Number);
     if (parts.length !== 2 || !parts[0] || !parts[1]) return json({ error: "Mã giỏ hàng không hợp lệ" }, 400);
-    const deny = requireSelfOrAdmin(parts[0]);
+    const deny = await requireSelfOrAdmin(parts[0]);
     if (deny) return deny;
     const qty = Number(body.quantity);
     if (qty <= 0) {
@@ -1371,7 +1531,7 @@ async function handleRestApi(request, db, url, subPath) {
     return json({ message: "Cập nhật giỏ hàng thành công" });
   }
   if ((m = subPath.match(/^\/carts\/remove\/(\d+)_(\d+)$/)) && method === "DELETE") {
-    const deny = requireSelfOrAdmin(Number(m[1]));
+    const deny = await requireSelfOrAdmin(Number(m[1]));
     if (deny) return deny;
     await db.prepare("DELETE FROM carts WHERE user_id = ? AND book_id = ?").bind(Number(m[1]), Number(m[2])).run();
     return json({ message: "Đã xóa khỏi giỏ hàng" });
@@ -1379,7 +1539,7 @@ async function handleRestApi(request, db, url, subPath) {
 
   // ORDERS
   if (subPath === "/orders/stats/summary" && method === "GET") {
-    const deny = requireAdmin();
+    const deny = await requireAdmin();
     if (deny) return deny;
     const [revRow, ordRow, bookRow, userRow, byStatus, byCat] = await db.batch([
       db.prepare("SELECT COALESCE(SUM(total_amount), 0) AS total_revenue FROM orders WHERE status != 'Đã hủy'"),
@@ -1399,7 +1559,7 @@ async function handleRestApi(request, db, url, subPath) {
     });
   }
   if (subPath === "/orders" && method === "GET") {
-    const deny = requireAdmin();
+    const deny = await requireAdmin();
     if (deny) return deny;
     const res = await db.prepare(
       `SELECT o.*, u.full_name, u.email FROM orders o LEFT JOIN users u ON o.user_id = u.user_id ORDER BY o.order_id DESC`
@@ -1407,7 +1567,7 @@ async function handleRestApi(request, db, url, subPath) {
     return json(res.results || []);
   }
   if ((m = subPath.match(/^\/orders\/user\/(\d+)$/)) && method === "GET") {
-    const deny = requireSelfOrAdmin(Number(m[1]));
+    const deny = await requireSelfOrAdmin(Number(m[1]));
     if (deny) return deny;
     const res = await db.prepare(
       `SELECT o.*, u.full_name, u.email FROM orders o LEFT JOIN users u ON o.user_id = u.user_id WHERE o.user_id = ? ORDER BY o.order_id DESC`
@@ -1415,7 +1575,7 @@ async function handleRestApi(request, db, url, subPath) {
     return json(res.results || []);
   }
   if (subPath === "/orders/checkout" && method === "POST") {
-    const deny = requireAuth();
+    const deny = await requireAuth();
     if (deny) return deny;
     const body = await request.json().catch(() => ({}));
     const uid = Number(sessionUser.user_id);
@@ -1532,13 +1692,14 @@ async function handleRestApi(request, db, url, subPath) {
       }
       stmts.push(db.prepare("DELETE FROM carts WHERE user_id = ?").bind(uid));
       await db.batch(stmts);
+      invalidateReadCache();
       return json({ message: "Đặt hàng thành công!", order_id: orderId, status, total_amount: totals.totalAmount }, 201);
     } finally {
       await releaseCheckoutLock(db, uid, lockToken);
     }
   }
   if ((m = subPath.match(/^\/orders\/(\d+)$/)) && method === "GET") {
-    const deny = requireAuth();
+    const deny = await requireAuth();
     if (deny) return deny;
     const orderId = Number(m[1]);
     const ord = await db.prepare(
@@ -1555,13 +1716,14 @@ async function handleRestApi(request, db, url, subPath) {
     return json({ ...ord, items: itemsRes.results || [] });
   }
   if ((m = subPath.match(/^\/orders\/(\d+)\/status$/)) && method === "PUT") {
-    const deny = requireAdmin();
+    const deny = await requireAdmin();
     if (deny) return deny;
     const body = await request.json().catch(() => ({}));
     const allowed = ["Chờ xác nhận", "Đang giao", "Hoàn thành", "Đã hủy"];
     const status = String(body.status || "");
     if (!allowed.includes(status)) return json({ error: "Trạng thái không hợp lệ." }, 400);
     await db.prepare("UPDATE orders SET status = ? WHERE order_id = ?").bind(status, Number(m[1])).run();
+    invalidateReadCache();
     return json({ message: "Cập nhật trạng thái thành công" });
   }
 

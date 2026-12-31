@@ -110,3 +110,18 @@ CREATE TABLE IF NOT EXISTS app_meta (
   meta_key TEXT PRIMARY KEY,
   meta_value TEXT NOT NULL
 );
+
+-- ============================================================================
+-- Performance Indexes (tăng tốc SELECT / JOIN / ORDER BY trên Cloudflare D1)
+-- ============================================================================
+CREATE INDEX IF NOT EXISTS idx_books_category_id ON books(category_id, book_id DESC);
+CREATE INDEX IF NOT EXISTS idx_books_type_id ON books(book_type, book_id DESC);
+CREATE INDEX IF NOT EXISTS idx_books_price ON books(price, book_id DESC);
+CREATE INDEX IF NOT EXISTS idx_books_sold_count ON books(sold_count DESC, book_id DESC);
+CREATE INDEX IF NOT EXISTS idx_reviews_book_id ON reviews(book_id, review_id DESC);
+CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders(user_id, order_id DESC);
+CREATE INDEX IF NOT EXISTS idx_orders_user_status ON orders(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items(order_id);
+CREATE INDEX IF NOT EXISTS idx_order_items_book_order ON order_items(book_id, order_id);
+CREATE INDEX IF NOT EXISTS idx_user_ebooks_order_id ON user_ebooks(order_id);
+CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users(lower(email));
