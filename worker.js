@@ -36,11 +36,19 @@ const SEED_BOOKS = [
 
 let initialized = false;
 
+const CSP_MAIN =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://images.unsplash.com https://encrypted-tbn0.gstatic.com https://img.vietqr.io https://placehold.co; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
+
+const CSP_EBOOK =
+  "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://images.unsplash.com https://encrypted-tbn0.gstatic.com https://img.vietqr.io https://placehold.co; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
+
 const SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
   "Referrer-Policy": "strict-origin-when-cross-origin",
-  "Permissions-Policy": "camera=(), microphone=(), geolocation=()"
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+  "Content-Security-Policy": CSP_MAIN
 };
 
 const SEED_ADMIN_HASH = "pbkdf2:100000:a8c5e7bf2b323b490c84793b3c4cb9bf:e9bd80babcc860b58cfefb4442b680cf016c0531f0ec34a9e776a10bdcb20045";
@@ -237,6 +245,47 @@ async function clearLoginFailures(db, email, ip) {
   ]);
 }
 
+async function checkActionRateLimit(db, rlKey, maxCount, windowMs) {
+  const now = Date.now();
+  const row = await db.prepare("SELECT count, window_start FROM rate_limits WHERE rl_key = ?").bind(rlKey).first();
+  if (!row || now - Number(row.window_start || 0) >= windowMs) {
+    await db.prepare(
+      "INSERT INTO rate_limits (rl_key, count, window_start) VALUES (?, 1, ?) ON CONFLICT(rl_key) DO UPDATE SET count = 1, window_start = excluded.window_start"
+    ).bind(rlKey, now).run();
+    return 0;
+  }
+  const next = Number(row.count || 0) + 1;
+  if (next > maxCount) {
+    return Math.max(1, Math.ceil((windowMs - (now - Number(row.window_start || 0))) / 1000));
+  }
+  await db.prepare("UPDATE rate_limits SET count = ? WHERE rl_key = ?").bind(next, rlKey).run();
+  return 0;
+}
+
+async function acquireCheckoutLock(db, userId) {
+  const now = Date.now();
+  const lockToken = crypto.randomUUID();
+  // Dọn khóa treo quá 30 giây (nếu request trước bị crash giữa chừng)
+  await db.prepare("DELETE FROM checkout_locks WHERE user_id = ? AND locked_at < ?").bind(userId, now - 30000).run();
+  const res = await db.prepare(
+    "INSERT OR IGNORE INTO checkout_locks (user_id, lock_token, locked_at) VALUES (?, ?, ?)"
+  ).bind(userId, lockToken, now).run();
+  if (Number(res.meta?.changes || 0) === 1) return lockToken;
+  return null;
+}
+
+async function releaseCheckoutLock(db, userId, lockToken) {
+  if (!lockToken) return;
+  await db.prepare("DELETE FROM checkout_locks WHERE user_id = ? AND lock_token = ?").bind(userId, lockToken).run();
+}
+
+async function findOrderByIdempotency(db, userId, idempotencyKey) {
+  if (!idempotencyKey) return null;
+  return db.prepare(
+    "SELECT order_id, status, total_amount FROM orders WHERE user_id = ? AND idempotency_key = ? LIMIT 1"
+  ).bind(userId, idempotencyKey).first();
+}
+
 async function ensureDb(db) {
   if (initialized) return;
 
@@ -251,8 +300,20 @@ async function ensureDb(db) {
     db.prepare(`CREATE TABLE IF NOT EXISTS reviews (review_id INTEGER PRIMARY KEY AUTOINCREMENT, book_id INTEGER NOT NULL, user_id INTEGER, user_name TEXT NOT NULL, rating INTEGER NOT NULL, comment TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))`),
     db.prepare(`CREATE TABLE IF NOT EXISTS user_ebooks (user_id INTEGER NOT NULL, book_id INTEGER NOT NULL, order_id INTEGER, unlocked_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (user_id, book_id))`),
     db.prepare(`CREATE TABLE IF NOT EXISTS app_meta (meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL)`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS login_attempts (attempt_key TEXT PRIMARY KEY, failed_count INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)`)
+    db.prepare(`CREATE TABLE IF NOT EXISTS login_attempts (attempt_key TEXT PRIMARY KEY, failed_count INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS checkout_locks (user_id INTEGER PRIMARY KEY, lock_token TEXT NOT NULL, locked_at INTEGER NOT NULL)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS rate_limits (rl_key TEXT PRIMARY KEY, count INTEGER NOT NULL, window_start INTEGER NOT NULL)`)
   ]);
+
+  // Đảm bảo cột idempotency_key + UNIQUE index trên bảng orders
+  const ordCols = await db.prepare("PRAGMA table_info(orders)").all();
+  const hasIdemCol = (ordCols.results || []).some((c) => c.name === "idempotency_key");
+  if (!hasIdemCol) {
+    await db.prepare("ALTER TABLE orders ADD COLUMN idempotency_key TEXT").run();
+  }
+  await db.prepare(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_user_idem ON orders(user_id, idempotency_key) WHERE idempotency_key IS NOT NULL AND idempotency_key != ''"
+  ).run();
 
   const countRow = await db.prepare("SELECT COUNT(*) AS cnt FROM categories").first();
   if (!countRow || Number(countRow.cnt) === 0) {
@@ -306,6 +367,28 @@ async function ensureDb(db) {
       db.prepare("UPDATE users SET password = ? WHERE lower(email) = 'nva@gmail.com'").bind(SEED_MEMBER_HASH),
       db.prepare("INSERT OR REPLACE INTO app_meta (meta_key, meta_value) VALUES ('security_hardening_v3', '1')")
     ]);
+  }
+
+  // Migration v4: dọn sạch tài khoản/đơn test pentest & khôi phục tồn kho sách #14
+  const cleanV4Row = await db.prepare("SELECT meta_value FROM app_meta WHERE meta_key = 'cleanup_pentest_v4'").first();
+  if (!cleanV4Row) {
+    const testUsers = await db.prepare(
+      "SELECT user_id FROM users WHERE role != 'Admin' AND lower(email) LIKE 'qa.pentest.%@example.com'"
+    ).all();
+    const stmts = [];
+    for (const u of testUsers.results || []) {
+      const uid = Number(u.user_id);
+      stmts.push(db.prepare("DELETE FROM order_items WHERE order_id IN (SELECT order_id FROM orders WHERE user_id = ?)").bind(uid));
+      stmts.push(db.prepare("DELETE FROM orders WHERE user_id = ?").bind(uid));
+      stmts.push(db.prepare("DELETE FROM carts WHERE user_id = ?").bind(uid));
+      stmts.push(db.prepare("DELETE FROM favorites WHERE user_id = ?").bind(uid));
+      stmts.push(db.prepare("DELETE FROM user_ebooks WHERE user_id = ?").bind(uid));
+      stmts.push(db.prepare("DELETE FROM reviews WHERE user_id = ?").bind(uid));
+      stmts.push(db.prepare("DELETE FROM users WHERE user_id = ?").bind(uid));
+    }
+    stmts.push(db.prepare("UPDATE books SET stock = 12 WHERE book_id = 14 AND stock <= 0"));
+    stmts.push(db.prepare("INSERT OR REPLACE INTO app_meta (meta_key, meta_value) VALUES ('cleanup_pentest_v4', '1')"));
+    await db.batch(stmts);
   }
 
   initialized = true;
@@ -422,6 +505,9 @@ export default {
       }
       for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
         headers.set(k, v);
+      }
+      if (path.startsWith("/ebook")) {
+        headers.set("Content-Security-Policy", CSP_EBOOK);
       }
       return new Response(assetRes.body, {
         status: assetRes.status,
@@ -661,57 +747,79 @@ export default {
         return json({ ok: true }, 201);
       }
 
-      // POST /api/orders/checkout (Kiểu 1: VietQR mở khóa đọc E-book ngay lập tức)
+      // POST /api/orders/checkout (bắt buộc phiên + khóa nguyên tử chống race condition + idempotency_key)
       if (path === "/api/orders/checkout" && request.method === "POST") {
-        const body = await request.json();
-        const userId = Number(body.userId);
-        let shippingAddress = String(body.shippingAddress || "").trim();
-
-        const cartRows = await db.prepare("SELECT c.book_id, c.quantity, b.title, b.price, b.stock, b.book_type FROM carts c JOIN books b ON c.book_id = b.book_id WHERE c.user_id = ?").bind(userId).all();
-        const items = (cartRows.results || []).map(r => ({ bookId: r.book_id, title: r.title, quantity: Number(r.quantity), price: Number(r.price), stock: Number(r.stock), bookType: r.book_type }));
-        if (!items.length) return json({ error: "Giỏ hàng đang trống." }, 400);
-
-        const isEbookOnly = items.every(i => String(i.bookType).toLowerCase() === "ebook");
-        if (!shippingAddress) {
-          if (isEbookOnly) shippingAddress = "Giao bản E-book trực tuyến qua tài khoản BookHub";
-          else return json({ error: "Vui lòng nhập địa chỉ nhận hàng." }, 400);
+        const sessionUser = await readSession(request, db);
+        if (!sessionUser) return json({ error: "Vui lòng đăng nhập để đặt hàng." }, 401);
+        const body = await request.json().catch(() => ({}));
+        const userId = Number(sessionUser.user_id);
+        if (body.userId !== undefined && Number(body.userId) !== userId) {
+          return json({ error: "Không được phép đặt hàng thay người dùng khác." }, 403);
         }
-
-        for (const it of items) {
-          if (String(it.bookType).toLowerCase() === "physical" && it.quantity > it.stock) {
-            return json({ error: `Sách "${it.title}" không đủ tồn kho (còn ${it.stock} cuốn).` }, 400);
-          }
+        const idempotencyKey = String(body.idempotencyKey || request.headers.get("Idempotency-Key") || "").trim().slice(0, 128);
+        const existingOrd = await findOrderByIdempotency(db, userId, idempotencyKey);
+        if (existingOrd) {
+          return json({ ok: true, orderId: existingOrd.order_id, idempotent: true }, 200);
         }
-
-        const totals = calcTotals(items, body.voucherCode);
-        if (totals.voucherError) return json({ error: totals.voucherError }, 400);
-
-        const paymentMethod = String(body.paymentMethod || "COD");
-        const isVietQR = paymentMethod.toLowerCase() === "vietqr";
-        const initialStatus = (isVietQR && isEbookOnly) ? "Hoàn thành" : "Chờ xác nhận";
-
-        const ins = await db.prepare("INSERT INTO orders (user_id, subtotal, discount_amount, shipping_fee, total_amount, voucher_code, payment_method, status, shipping_address) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-          .bind(userId, totals.subtotal, totals.discountAmount, totals.shippingFee, totals.totalAmount, totals.appliedVoucher, paymentMethod, initialStatus, shippingAddress).run();
-        const orderId = ins.meta.last_row_id;
-
-        const batch = [];
-        const unlockedBookIds = [];
-        for (const it of items) {
-          batch.push(db.prepare("INSERT INTO order_items (order_id, book_id, quantity, unit_price) VALUES (?, ?, ?, ?)").bind(orderId, it.bookId, it.quantity, it.price));
-          if (String(it.bookType).toLowerCase() === "physical") {
-            batch.push(db.prepare("UPDATE books SET stock = MAX(0, stock - ?), sold_count = sold_count + ? WHERE book_id = ?").bind(it.quantity, it.quantity, it.bookId));
-          } else {
-            batch.push(db.prepare("UPDATE books SET sold_count = sold_count + ? WHERE book_id = ?").bind(it.quantity, it.bookId));
-          }
-          if (isVietQR) {
-            batch.push(db.prepare("INSERT OR IGNORE INTO user_ebooks (user_id, book_id, order_id) VALUES (?, ?, ?)").bind(userId, it.bookId, orderId));
-            unlockedBookIds.push(it.bookId);
-          }
+        const lockToken = await acquireCheckoutLock(db, userId);
+        if (!lockToken) {
+          const retryOrd = await findOrderByIdempotency(db, userId, idempotencyKey);
+          if (retryOrd) return json({ ok: true, orderId: retryOrd.order_id, idempotent: true }, 200);
+          return json({ error: "Đơn hàng đang được xử lý, vui lòng không bấm đặt nhiều lần." }, 409);
         }
-        batch.push(db.prepare("DELETE FROM carts WHERE user_id = ?").bind(userId));
-        await db.batch(batch);
+        try {
+          const retryOrd = await findOrderByIdempotency(db, userId, idempotencyKey);
+          if (retryOrd) return json({ ok: true, orderId: retryOrd.order_id, idempotent: true }, 200);
 
-        return json({ ok: true, orderId, unlockedBookIds, instantUnlocked: isVietQR }, 201);
+          let shippingAddress = String(body.shippingAddress || "").trim();
+          const cartRows = await db.prepare("SELECT c.book_id, c.quantity, b.title, b.price, b.stock, b.book_type FROM carts c JOIN books b ON c.book_id = b.book_id WHERE c.user_id = ?").bind(userId).all();
+          const items = (cartRows.results || []).map(r => ({ bookId: r.book_id, title: r.title, quantity: Number(r.quantity), price: Number(r.price), stock: Number(r.stock), bookType: r.book_type }));
+          if (!items.length) return json({ error: "Giỏ hàng đang trống." }, 400);
+
+          const isEbookOnly = items.every(i => String(i.bookType).toLowerCase() === "ebook");
+          if (!shippingAddress) {
+            if (isEbookOnly) shippingAddress = "Giao bản E-book trực tuyến qua tài khoản BookHub";
+            else return json({ error: "Vui lòng nhập địa chỉ nhận hàng." }, 400);
+          }
+
+          for (const it of items) {
+            if (String(it.bookType).toLowerCase() === "physical" && it.quantity > it.stock) {
+              return json({ error: `Sách "${it.title}" không đủ tồn kho (còn ${it.stock} cuốn).` }, 400);
+            }
+          }
+
+          const totals = calcTotals(items, body.voucherCode);
+          if (totals.voucherError) return json({ error: totals.voucherError }, 400);
+
+          const paymentMethod = String(body.paymentMethod || "COD");
+          const isVietQR = paymentMethod.toLowerCase() === "vietqr";
+          const initialStatus = (isVietQR && isEbookOnly) ? "Hoàn thành" : "Chờ xác nhận";
+
+          const ins = await db.prepare("INSERT INTO orders (user_id, subtotal, discount_amount, shipping_fee, total_amount, voucher_code, payment_method, status, shipping_address, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(userId, totals.subtotal, totals.discountAmount, totals.shippingFee, totals.totalAmount, totals.appliedVoucher, paymentMethod, initialStatus, shippingAddress, idempotencyKey || null).run();
+          const orderId = ins.meta.last_row_id;
+
+          const batch = [];
+          const unlockedBookIds = [];
+          for (const it of items) {
+            batch.push(db.prepare("INSERT INTO order_items (order_id, book_id, quantity, unit_price) VALUES (?, ?, ?, ?)").bind(orderId, it.bookId, it.quantity, it.price));
+            if (String(it.bookType).toLowerCase() === "physical") {
+              batch.push(db.prepare("UPDATE books SET stock = MAX(0, stock - ?), sold_count = sold_count + ? WHERE book_id = ?").bind(it.quantity, it.quantity, it.bookId));
+            } else {
+              batch.push(db.prepare("UPDATE books SET sold_count = sold_count + ? WHERE book_id = ?").bind(it.quantity, it.bookId));
+            }
+            if (isVietQR) {
+              batch.push(db.prepare("INSERT OR IGNORE INTO user_ebooks (user_id, book_id, order_id) VALUES (?, ?, ?)").bind(userId, it.bookId, orderId));
+              unlockedBookIds.push(it.bookId);
+            }
+          }
+          batch.push(db.prepare("DELETE FROM carts WHERE user_id = ?").bind(userId));
+          await db.batch(batch);
+
+          return json({ ok: true, orderId, unlockedBookIds, instantUnlocked: isVietQR }, 201);
+        } finally {
+          await releaseCheckoutLock(db, userId, lockToken);
+        }
       }
 
       // Admin Books CRUD (bắt buộc cookie bh_session quyền Admin)
@@ -1142,6 +1250,11 @@ async function handleRestApi(request, db, url, subPath) {
     return json(res.results || []);
   }
   if (subPath === "/accounts/register" && method === "POST") {
+    const ip = getClientIp(request);
+    const waitSec = await checkActionRateLimit(db, `reg:${ip}`, 5, 15 * 60 * 1000);
+    if (waitSec > 0) {
+      return json({ error: `Bạn thao tác đăng ký quá nhanh. Vui lòng thử lại sau ${Math.ceil(waitSec / 60)} phút.` }, 429);
+    }
     const body = await request.json().catch(() => ({}));
     const fullName = String(body.full_name || "").trim();
     const email = String(body.email || "").trim().toLowerCase();
@@ -1157,6 +1270,28 @@ async function handleRestApi(request, db, url, subPath) {
       "INSERT INTO users (full_name, email, password, phone, address, role) VALUES (?, ?, ?, ?, ?, 'Member')"
     ).bind(fullName, email, hash, String(body.phone || "").trim(), String(body.address || "").trim()).run();
     return json({ message: "Đăng ký thành công", user_id: out.meta?.last_row_id }, 201);
+  }
+  if ((m = subPath.match(/^\/accounts\/(\d+)$/)) && method === "DELETE") {
+    const deny = requireAdmin();
+    if (deny) return deny;
+    const targetId = Number(m[1]);
+    if (targetId === Number(sessionUser.user_id)) {
+      return json({ error: "Không thể tự xóa tài khoản Admin đang đăng nhập." }, 400);
+    }
+    const target = await db.prepare("SELECT user_id, role FROM users WHERE user_id = ?").bind(targetId).first();
+    if (!target) return json({ error: "Không tìm thấy tài khoản." }, 404);
+    if (target.role === "Admin") return json({ error: "Không thể xóa tài khoản Admin." }, 403);
+    await db.batch([
+      db.prepare("DELETE FROM order_items WHERE order_id IN (SELECT order_id FROM orders WHERE user_id = ?)").bind(targetId),
+      db.prepare("DELETE FROM orders WHERE user_id = ?").bind(targetId),
+      db.prepare("DELETE FROM carts WHERE user_id = ?").bind(targetId),
+      db.prepare("DELETE FROM favorites WHERE user_id = ?").bind(targetId),
+      db.prepare("DELETE FROM user_ebooks WHERE user_id = ?").bind(targetId),
+      db.prepare("DELETE FROM reviews WHERE user_id = ?").bind(targetId),
+      db.prepare("DELETE FROM checkout_locks WHERE user_id = ?").bind(targetId),
+      db.prepare("DELETE FROM users WHERE user_id = ?").bind(targetId)
+    ]);
+    return json({ message: "Đã xóa tài khoản và dữ liệu liên quan." });
   }
   if (subPath === "/accounts/login" && method === "POST") {
     const body = await request.json().catch(() => ({}));
@@ -1202,6 +1337,9 @@ async function handleRestApi(request, db, url, subPath) {
     if (deny) return deny;
     const body = await request.json().catch(() => ({}));
     const uid = Number(sessionUser.user_id);
+    if (body.user_id !== undefined && Number(body.user_id) !== uid) {
+      return json({ error: "Không được phép thao tác giỏ hàng của người dùng khác." }, 403);
+    }
     const bid = Number(body.book_id);
     const bookRow = await db.prepare("SELECT book_type FROM books WHERE book_id = ?").bind(bid).first();
     if (!bookRow) return json({ error: "Không tìm thấy sách." }, 404);
@@ -1281,46 +1419,123 @@ async function handleRestApi(request, db, url, subPath) {
     if (deny) return deny;
     const body = await request.json().catch(() => ({}));
     const uid = Number(sessionUser.user_id);
+    if (body.user_id !== undefined && Number(body.user_id) !== uid) {
+      return json({ error: "Không được phép đặt hàng thay người dùng khác." }, 403);
+    }
+    const rlSec = await checkActionRateLimit(db, `chk:${uid}`, 10, 60 * 1000);
+    if (rlSec > 0) {
+      return json({ error: `Bạn thao tác đặt hàng quá nhanh. Vui lòng chờ ${rlSec} giây.` }, 429);
+    }
+
     const addr = String(body.shipping_address || "").trim();
     const paymentMethod = String(body.payment_method || "COD");
-    if (!uid || !addr) return json({ error: "Thiếu thông tin người dùng hoặc địa chỉ." }, 400);
+    if (!uid || !addr) return json({ error: "Thiếu thông tin địa chỉ nhận hàng." }, 400);
 
-    const cartRes = await db.prepare(
-      `SELECT c.quantity, b.book_id, b.title, b.price, b.stock, b.book_type AS bookType
-       FROM carts c JOIN books b ON c.book_id = b.book_id WHERE c.user_id = ?`
-    ).bind(uid).all();
-    const items = cartRes.results || [];
-    if (!items.length) return json({ error: "Giỏ hàng đang trống." }, 400);
-    for (const it of items) {
-      if (String(it.bookType || "").toLowerCase() === "physical" && Number(it.stock) < Number(it.quantity)) {
-        return json({ error: `Sách "${it.title}" chỉ còn ${it.stock} cuốn trong kho.` }, 409);
+    const idempotencyKey = String(body.idempotency_key || request.headers.get("Idempotency-Key") || "").trim().slice(0, 128);
+    if (idempotencyKey) {
+      const existing = await findOrderByIdempotency(db, uid, idempotencyKey);
+      if (existing) {
+        return json({
+          message: "Đơn hàng đã được ghi nhận trước đó.",
+          order_id: existing.order_id,
+          status: existing.status,
+          total_amount: Number(existing.total_amount),
+          idempotent: true
+        }, 200);
       }
     }
 
-    const totals = calcTotals(items, body.voucher_code || "");
-    const isEbookOnly = items.every((i) => String(i.bookType || "").toLowerCase() === "ebook");
-    const status = isEbookOnly && paymentMethod === "VietQR" ? "Hoàn thành" : "Chờ xác nhận";
-
-    const ordOut = await db.prepare(
-      "INSERT INTO orders (user_id, subtotal, discount_amount, shipping_fee, total_amount, voucher_code, payment_method, status, shipping_address) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    ).bind(uid, totals.subtotal, totals.discountAmount, totals.shippingFee, totals.totalAmount, totals.appliedVoucher, paymentMethod, status, addr).run();
-    const orderId = ordOut.meta?.last_row_id;
-
-    const stmts = [];
-    for (const it of items) {
-      stmts.push(db.prepare("INSERT INTO order_items (order_id, book_id, quantity, unit_price) VALUES (?, ?, ?, ?)").bind(orderId, it.book_id, it.quantity, it.price));
-      if (String(it.bookType || "").toLowerCase() === "physical") {
-        stmts.push(db.prepare("UPDATE books SET stock = MAX(0, stock - ?), sold_count = sold_count + ? WHERE book_id = ?").bind(it.quantity, it.quantity, it.book_id));
-      } else {
-        stmts.push(db.prepare("UPDATE books SET sold_count = sold_count + ? WHERE book_id = ?").bind(it.quantity, it.book_id));
-        if (paymentMethod === "VietQR") {
-          stmts.push(db.prepare("INSERT OR IGNORE INTO user_ebooks (user_id, book_id, order_id) VALUES (?, ?, ?)").bind(uid, it.book_id, orderId));
+    // Lớp 1: Khóa nguyên tử theo từng user_id — trong N request song song, DUY NHẤT 1 request thắng khóa
+    const lockToken = await acquireCheckoutLock(db, uid);
+    if (!lockToken) {
+      if (idempotencyKey) {
+        const retryExisting = await findOrderByIdempotency(db, uid, idempotencyKey);
+        if (retryExisting) {
+          return json({
+            message: "Đơn hàng đã được ghi nhận trước đó.",
+            order_id: retryExisting.order_id,
+            status: retryExisting.status,
+            total_amount: Number(retryExisting.total_amount),
+            idempotent: true
+          }, 200);
         }
       }
+      return json({ error: "Đơn hàng đang được xử lý, vui lòng không bấm đặt nhiều lần." }, 409);
     }
-    stmts.push(db.prepare("DELETE FROM carts WHERE user_id = ?").bind(uid));
-    await db.batch(stmts);
-    return json({ message: "Đặt hàng thành công!", order_id: orderId, status, total_amount: totals.totalAmount }, 201);
+
+    try {
+      // Kiểm tra lại idempotency_key sau khi giành được khóa
+      if (idempotencyKey) {
+        const existingAfterLock = await findOrderByIdempotency(db, uid, idempotencyKey);
+        if (existingAfterLock) {
+          return json({
+            message: "Đơn hàng đã được ghi nhận trước đó.",
+            order_id: existingAfterLock.order_id,
+            status: existingAfterLock.status,
+            total_amount: Number(existingAfterLock.total_amount),
+            idempotent: true
+          }, 200);
+        }
+      }
+
+      const cartRes = await db.prepare(
+        `SELECT c.quantity, b.book_id, b.title, b.price, b.stock, b.book_type AS bookType
+         FROM carts c JOIN books b ON c.book_id = b.book_id WHERE c.user_id = ?`
+      ).bind(uid).all();
+      const items = cartRes.results || [];
+      if (!items.length) return json({ error: "Giỏ hàng đang trống." }, 400);
+      for (const it of items) {
+        if (String(it.bookType || "").toLowerCase() === "physical" && Number(it.stock) < Number(it.quantity)) {
+          return json({ error: `Sách "${it.title}" chỉ còn ${it.stock} cuốn trong kho.` }, 409);
+        }
+      }
+
+      const totals = calcTotals(items, body.voucher_code || "");
+      if (totals.voucherError) return json({ error: totals.voucherError }, 400);
+
+      const isEbookOnly = items.every((i) => String(i.bookType || "").toLowerCase() === "ebook");
+      const status = isEbookOnly && paymentMethod === "VietQR" ? "Hoàn thành" : "Chờ xác nhận";
+
+      let orderId;
+      try {
+        const ordOut = await db.prepare(
+          "INSERT INTO orders (user_id, subtotal, discount_amount, shipping_fee, total_amount, voucher_code, payment_method, status, shipping_address, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        ).bind(uid, totals.subtotal, totals.discountAmount, totals.shippingFee, totals.totalAmount, totals.appliedVoucher, paymentMethod, status, addr, idempotencyKey || null).run();
+        orderId = ordOut.meta?.last_row_id;
+      } catch (e) {
+        if (idempotencyKey && String(e?.message || "").toLowerCase().includes("unique")) {
+          const dupOrd = await findOrderByIdempotency(db, uid, idempotencyKey);
+          if (dupOrd) {
+            return json({
+              message: "Đơn hàng đã được ghi nhận trước đó.",
+              order_id: dupOrd.order_id,
+              status: dupOrd.status,
+              total_amount: Number(dupOrd.total_amount),
+              idempotent: true
+            }, 200);
+          }
+        }
+        throw e;
+      }
+
+      const stmts = [];
+      for (const it of items) {
+        stmts.push(db.prepare("INSERT INTO order_items (order_id, book_id, quantity, unit_price) VALUES (?, ?, ?, ?)").bind(orderId, it.book_id, it.quantity, it.price));
+        if (String(it.bookType || "").toLowerCase() === "physical") {
+          stmts.push(db.prepare("UPDATE books SET stock = MAX(0, stock - ?), sold_count = sold_count + ? WHERE book_id = ? AND stock >= ?").bind(it.quantity, it.quantity, it.book_id, it.quantity));
+        } else {
+          stmts.push(db.prepare("UPDATE books SET sold_count = sold_count + ? WHERE book_id = ?").bind(it.quantity, it.book_id));
+          if (paymentMethod === "VietQR") {
+            stmts.push(db.prepare("INSERT OR IGNORE INTO user_ebooks (user_id, book_id, order_id) VALUES (?, ?, ?)").bind(uid, it.book_id, orderId));
+          }
+        }
+      }
+      stmts.push(db.prepare("DELETE FROM carts WHERE user_id = ?").bind(uid));
+      await db.batch(stmts);
+      return json({ message: "Đặt hàng thành công!", order_id: orderId, status, total_amount: totals.totalAmount }, 201);
+    } finally {
+      await releaseCheckoutLock(db, uid, lockToken);
+    }
   }
   if ((m = subPath.match(/^\/orders\/(\d+)$/)) && method === "GET") {
     const deny = requireAuth();
